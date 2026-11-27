@@ -1,0 +1,14 @@
+Маяк · Android
+
+CameraX 1.4.2 and AndroidX Activity 1.9.3
+Copyright The Android Open Source Project. Licensed under Apache-2.0.
+https://developer.android.com/jetpack
+
+ZXing Core 3.5.3
+Copyright the ZXing authors. Licensed under Apache-2.0.
+https://github.com/zxing/zxing
+
+ggwave 0.4.3 uses FFT routines by Takuya Ooura, copyright 1996–2001.
+https://www.kurims.kyoto-u.ac.jp/~ooura/fft.html
+
+The full notices for ggwave and its Reed-Solomon implementation are included alongside this file.

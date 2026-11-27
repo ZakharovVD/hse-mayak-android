@@ -1,0 +1,1077 @@
+package app.mayak.transfer;
+
+import static app.mayak.transfer.Design.*;
+
+import android.Manifest;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.text.Editable;
+import android.text.InputFilter;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.camera.view.PreviewView;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public final class MainActivity extends ComponentActivity {
+    enum Page { HOME, COMPOSE, RECEIVE, PREPARE, TRANSMIT, LISTEN, RESULT, HISTORY, METRICS, ERROR }
+    private static final int DARK = 0xff172321;
+    private static final int GOOD_PANEL = 0xff1b3028;
+    private static final int BAD_PANEL = 0xff302727;
+    private static final int BAD_LINE = 0xff75534e;
+    private static final int AUDIO_PANEL = 0xff232435;
+    private static final int OPTICAL_PANEL = 0xff1b303b;
+    private static final Locale RU = Locale.forLanguageTag("ru-RU");
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private Design ui;
+    private Journal journal;
+    private Page page = Page.HOME;
+    private LinearLayout root, body;
+    private Channel mode = Channel.QR;
+    private Protocol.Kind kind = Protocol.Kind.FILE;
+    private Protocol.Payload file, outgoing, incoming;
+    private String text = "", code = "";
+    private String draftError = "";
+    private String errorMessage = "";
+    private boolean errorReceiving;
+    private boolean probeShown;
+    private boolean probeInFlight;
+    private boolean samples;
+    private boolean saving;
+    private boolean loadingFile;
+    private Channel historyFilter;
+    private Uri savedUri;
+    private long receiveStarted;
+    private long receiveMs;
+    private long receiveId;
+    private HardwareSession session;
+    private Runnable permissionAction;
+    private TextView stageStatus, progressText, micStatus, noiseStatus, dataStatus, opticalStatus, timer;
+    private Design.Meter wave, packetBar, micBar, noiseBar, opticalBar;
+    private TextView bitLabel;
+    private ImageView qrImage;
+    private boolean didHaptic;
+
+    private final ActivityResultLauncher<String[]> pickDocument = registerForActivityResult(
+            new ActivityResultContracts.OpenDocument(), uri -> {
+                if (uri == null) return;
+                loadingFile = true;
+                draftError = "";
+                if (page == Page.COMPOSE) compose();
+                io.execute(() -> {
+                    try {
+                        Protocol.Payload result = Documents.read(getContentResolver(), uri);
+                        handler.post(() -> {
+                            if (isDestroyed()) return;
+                            loadingFile = false;
+                            file = result;
+                            if (page == Page.COMPOSE && kind == Protocol.Kind.FILE) compose();
+                        });
+                    } catch (Exception e) {
+                        handler.post(() -> {
+                            if (isDestroyed()) return;
+                            loadingFile = false;
+                            draftError = e instanceof IllegalArgumentException ? e.getMessage() :
+                                    "Не удалось прочитать файл. Выберите доступный документ.";
+                            if (page == Page.COMPOSE) compose();
+                        });
+                    }
+                });
+            });
+    private final ActivityResultLauncher<Intent> createDocument = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(), result -> {
+                Uri uri = result.getData() == null ? null : result.getData().getData();
+                if (result.getResultCode() != RESULT_OK || uri == null || incoming == null) return;
+                Protocol.Payload payload = incoming;
+                long id = receiveId;
+                saving = true;
+                errorMessage = "";
+                result();
+                io.execute(() -> {
+                    try {
+                        Documents.write(getContentResolver(), uri, payload);
+                        String detail = "Файл сохранён · SHA-256 совпал";
+                        try { journal.saved(id); }
+                        catch (RuntimeException failure) { detail = "Файл сохранён, запись в журнале не обновилась"; }
+                        String status = detail;
+                        handler.post(() -> {
+                            if (isDestroyed() || incoming != payload) return;
+                            saving = false;
+                            savedUri = uri;
+                            if (!status.endsWith("совпал")) errorMessage = status;
+                            if (page == Page.RESULT) result();
+                        });
+                    } catch (Exception failure) {
+                        handler.post(() -> {
+                            if (isDestroyed() || incoming != payload) return;
+                            saving = false;
+                            errorMessage = "Не удалось сохранить файл. Выберите другую папку и повторите.";
+                            if (page == Page.RESULT) result();
+                        });
+                    }
+                });
+            });
+    private final ActivityResultLauncher<String> permit = registerForActivityResult(
+            new ActivityResultContracts.RequestPermission(), granted -> {
+                Runnable action = permissionAction;
+                permissionAction = null;
+                if (granted && action != null) action.run();
+                else if (!granted) failScreen(mode == Channel.SOUND ? "Нет доступа к микрофону." : "Нет доступа к камере.",
+                        page == Page.RECEIVE);
+            });
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        ui = new Design(this);
+        journal = new Journal(this);
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        getWindow().setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override public void handleOnBackPressed() { back(); }
+        });
+        if (state != null) {
+            mode = Channel.valueOf(state.getString("mode", "QR"));
+            kind = Protocol.Kind.valueOf(state.getString("kind", "FILE"));
+            file = restore(state, "file");
+            incoming = restore(state, "incoming");
+            text = state.getString("text", "");
+            code = state.getString("code", "");
+            receiveMs = state.getLong("time");
+            receiveId = state.getLong("entry");
+            String uri = state.getString("savedUri");
+            if (uri != null) savedUri = Uri.parse(uri);
+            Page prior = Page.valueOf(state.getString("page", "HOME"));
+            if (prior == Page.RESULT && incoming != null) { result(); return; }
+            if (prior == Page.COMPOSE) { compose(); return; }
+            if (prior == Page.HISTORY) { history(false); return; }
+            if (prior == Page.METRICS) { history(true); return; }
+        }
+        home();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putString("page", page.name());
+        out.putString("mode", mode.name());
+        out.putString("kind", kind.name());
+        out.putString("text", text);
+        out.putString("code", code);
+        store(out, "file", file);
+        store(out, "incoming", incoming);
+        out.putLong("time", receiveMs);
+        out.putLong("entry", receiveId);
+        if (savedUri != null) out.putString("savedUri", savedUri.toString());
+    }
+
+    private static void store(Bundle state, String key, Protocol.Payload p) {
+        if (p == null) return;
+        state.putString(key + "Kind", p.kind.name());
+        state.putString(key + "Name", p.name);
+        state.putByteArray(key, p.bytes);
+    }
+
+    private static Protocol.Payload restore(Bundle state, String key) {
+        byte[] value = state.getByteArray(key);
+        return value == null ? null : new Protocol.Payload(Protocol.Kind.valueOf(state.getString(key + "Kind")),
+                state.getString(key + "Name"), value);
+    }
+
+    private void screen(Page target, String title, Channel badge) {
+        page = target;
+        root = ui.col();
+        root.setBackgroundColor(NIGHT);
+        ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
+            Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            Insets keyboard = insets.getInsets(WindowInsetsCompat.Type.ime());
+            root.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, keyboard.bottom));
+            return insets;
+        });
+        LinearLayout header = ui.row();
+        ui.inset(header, 17, 6);
+        if (target == Page.HOME) {
+            TextView logo = ui.text("◔", 23, GOLD, true);
+            logo.setGravity(Gravity.CENTER);
+            logo.setBackground(ui.card(0xff382919, 0xff5b4833, 9));
+            header.addView(logo, new LinearLayout.LayoutParams(ui.dp(33), ui.dp(33)));
+        } else if (target != Page.HISTORY && target != Page.METRICS) {
+            TextView arrow = ui.button("‹", INK, PANEL, this::back);
+            arrow.setTextSize(22);
+            arrow.setContentDescription("Назад");
+            arrow.setPadding(0, 0, 0, 0);
+            arrow.setMinHeight(0);
+            header.addView(arrow, new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
+        }
+        TextView titleView = ui.text(title, 19, INK, true);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, -2, 1);
+        if (header.getChildCount() > 0) titleParams.leftMargin = ui.dp(11);
+        header.addView(titleView, titleParams);
+        if (badge != null) {
+            TextView channel = ui.label(badge.icon + "  " + badge.label, badge.color);
+            channel.setBackground(ui.card(PANEL, LINE, 8));
+            ui.inset(channel, 8, 6);
+            header.addView(channel, new LinearLayout.LayoutParams(-2, -2));
+        }
+        root.addView(header, new LinearLayout.LayoutParams(-1, ui.dp(56)));
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        scroll.setVerticalScrollBarEnabled(false);
+        body = ui.col();
+        body.setPadding(ui.dp(17), ui.dp(10), ui.dp(17), ui.dp(15));
+        scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        if (target == Page.HOME || target == Page.HISTORY || target == Page.METRICS) navigation();
+        setContentView(root);
+        ViewCompat.requestApplyInsets(root);
+        stageStatus = progressText = micStatus = noiseStatus = dataStatus = opticalStatus = timer = bitLabel = null;
+        wave = packetBar = micBar = noiseBar = opticalBar = null;
+        qrImage = null;
+    }
+
+    private void navigation() {
+        LinearLayout nav = ui.row();
+        ui.inset(nav, 11, 5);
+        nav.setBackgroundColor(0xff141f23);
+        Page[] pages = {Page.HOME, Page.HISTORY, Page.METRICS};
+        String[] titles = {"⌂\nГлавная", "↶\nИстория", "▥\nМетрики"};
+        for (int i = 0; i < pages.length; i++) {
+            Page item = pages[i];
+            TextView button = ui.button(titles[i], item == page ? GOLD : MUTED,
+                    item == page ? 0xff30271f : Color.TRANSPARENT, () -> {
+                        if (item == Page.HOME) home(); else history(item == Page.METRICS);
+                    });
+            button.setTextSize(12);
+            button.setSelected(item == page);
+            button.setContentDescription(titles[i].substring(titles[i].indexOf('\n') + 1));
+            LinearLayout.LayoutParams pos = new LinearLayout.LayoutParams(0, -2, 1);
+            pos.setMargins(ui.dp(2), 0, ui.dp(2), 0);
+            nav.addView(button, pos);
+        }
+        root.addView(nav, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void heading(String title, String summary) {
+        TextView titleView = ui.text(title, 29, INK, true);
+        titleView.setLetterSpacing(-.038f);
+        ViewCompat.setAccessibilityHeading(titleView, true);
+        ui.add(body, titleView, 0);
+        ui.add(body, ui.text(summary, 14, MUTED, false), 8);
+    }
+
+    private void footer(String main, int tint, Runnable action, String secondary, Runnable alternative) {
+        body.addView(new View(this), new LinearLayout.LayoutParams(-1, ui.dp(12), 1));
+        boolean darkText = tint != PANEL && tint != Color.TRANSPARENT;
+        ui.add(body, ui.button(main, darkText ? DARK : INK, tint, action), 12);
+        if (secondary != null) ui.add(body, ui.button(secondary, MUTED, Color.TRANSPARENT, alternative), 4);
+    }
+
+    private LinearLayout info(String title, String note, int tone, int background, int border) {
+        LinearLayout card = ui.tile(background, border, 14);
+        ui.add(card, ui.text(title, 14, tone, true), 0);
+        if (note != null) ui.add(card, ui.text(note, 12, MUTED, false), 6);
+        return card;
+    }
+
+    private void home() {
+        endSession();
+        screen(Page.HOME, "Маяк", null);
+        FrameLayout banner = new FrameLayout(this);
+        banner.setBackground(ui.card(PANEL, LINE, 23));
+        banner.setClipToOutline(true);
+        ImageView art = new ImageView(this);
+        art.setImageResource(R.drawable.lens);
+        art.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        art.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        banner.addView(art, new FrameLayout.LayoutParams(-1, -1));
+        View fade = new View(this);
+        fade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x00000000, 0x1611191d, 0xff11191d}));
+        banner.addView(fade, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout copy = ui.col();
+        ui.inset(copy, 17, 17);
+        TextView big = ui.text("Передача\nбез сети", 35, INK, true);
+        big.setLetterSpacing(-.057f);
+        ui.add(copy, big, 0);
+        ui.add(copy, ui.text("Светом или звуком между телефонами", 13, MUTED, false), 7);
+        banner.addView(copy, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+        ui.addFixed(body, banner, 230, 0);
+        LinearLayout pills = ui.row();
+        for (Channel channel : Channel.values()) {
+            TextView p = ui.label(channel.icon + "  " + channel.label, channel.color);
+            p.setGravity(Gravity.CENTER);
+            p.setBackground(ui.card(PANEL, 0, 8));
+            ui.inset(p, 2, 5);
+            LinearLayout.LayoutParams pos = new LinearLayout.LayoutParams(0, -2, 1);
+            pos.setMargins(ui.dp(2), 0, ui.dp(2), 0);
+            pills.addView(p, pos);
+        }
+        ui.add(body, pills, 10);
+        ui.add(body, tileAction("↗", "Отправить", "Файл, текст или код", GOLD, this::compose), 13);
+        ui.add(body, tileAction("↙", "Принять", "Выбрать способ приёма", PANEL, this::receivePicker), 9);
+    }
+
+    private LinearLayout tileAction(String glyph, String title, String subtitle, int color, Runnable action) {
+        int ink = color == GOLD ? DARK : INK;
+        LinearLayout row = ui.row();
+        row.setBackground(ui.card(color, color == GOLD ? GOLD : LINE, 15));
+        row.setMinimumHeight(ui.dp(60));
+        ui.inset(row, 11, 8);
+        TextView icon = ui.text(glyph, 21, color == GOLD ? DARK : MINT, true);
+        icon.setGravity(Gravity.CENTER);
+        icon.setBackground(ui.card(color == GOLD ? 0xffeba966 : 0xff25423a, 0, 10));
+        row.addView(icon, new LinearLayout.LayoutParams(ui.dp(35), ui.dp(35)));
+        LinearLayout copy = ui.col();
+        ui.add(copy, ui.text(title, 16, ink, true), 0);
+        ui.add(copy, ui.text(subtitle, 12, color == GOLD ? 0xff604535 : MUTED, false), 3);
+        LinearLayout.LayoutParams text = new LinearLayout.LayoutParams(0, -2, 1);
+        text.leftMargin = ui.dp(10);
+        row.addView(copy, text);
+        row.addView(ui.text("›", 20, ink, true));
+        row.setContentDescription(title);
+        row.setFocusable(true);
+        row.setOnClickListener(v -> action.run());
+        return row;
+    }
+
+    private void compose() {
+        endSession();
+        screen(Page.COMPOSE, "Отправить", null);
+        heading("Что передаём?", "Выберите данные и подходящий способ.");
+        ui.add(body, segments(new String[]{"Файл", "Текст", "Код"}, kind.ordinal(), selected -> {
+            kind = Protocol.Kind.values()[selected];
+            draftError = "";
+            compose();
+        }), 13);
+
+        EditText input = null;
+        TextView count = null;
+        if (kind == Protocol.Kind.FILE) {
+            if (file != null) ui.add(body, payloadCard(file), 12);
+            TextView choose = ui.button(loadingFile ? "Читаем файл…" : file == null ? "Выбрать файл" : "Заменить файл",
+                    INK, PANEL, () -> pickDocument.launch(new String[]{"*/*"}));
+            choose.setEnabled(!loadingFile);
+            ui.add(body, choose, 10);
+            ui.add(body, ui.text("Файл до 64 КиБ · исходное содержимое", 12, MUTED, false), 6);
+        } else {
+            input = new EditText(this);
+            boolean hex = kind == Protocol.Kind.CODE;
+            input.setSingleLine(hex);
+            input.setGravity(Gravity.TOP | Gravity.START);
+            input.setTextColor(INK);
+            input.setHintTextColor(MUTED);
+            input.setHint(hex ? "Например, A5" : "Короткое сообщение");
+            input.setContentDescription(hex ? "Две шестнадцатеричные цифры" : "Текст сообщения");
+            input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(hex ? 2 : Protocol.MAX_FILE)});
+            input.setBackground(ui.card(PANEL, LINE, 14));
+            ui.inset(input, 13, 11);
+            input.setMinLines(hex ? 1 : 3);
+            input.setText(hex ? code : text);
+            count = ui.text("", 12, MUTED, false);
+            ui.add(body, input, 12);
+            ui.add(body, count, 6);
+        }
+        if (!draftError.isEmpty()) ui.add(body, info("Проверьте данные", draftError, ERROR, BAD_PANEL, BAD_LINE), 10);
+        ui.add(body, ui.label("СПОСОБ ПЕРЕДАЧИ", MUTED), 14);
+        LinearLayout choices = ui.col();
+        ui.add(body, choices, 3);
+        TextView next = ui.button("Продолжить", DARK, GOLD, () -> {
+            outgoing = draft();
+            if (!mode.supports(outgoing)) return;
+            hideKeyboard();
+            probeShown = false;
+            prepare();
+        });
+        body.addView(new View(this), new LinearLayout.LayoutParams(-1, ui.dp(8), 1));
+        ui.add(body, next, 11);
+        TextView sizeLabel = count;
+        Runnable update = () -> {
+            Protocol.Payload candidate = draft();
+            if (candidate != null && !mode.supports(candidate)) mode = Channel.QR;
+            if (sizeLabel != null) sizeLabel.setText(kind == Protocol.Kind.CODE ?
+                    "Две цифры от 0–9 или A–F · 1 Б" : Measures.size(text.getBytes(StandardCharsets.UTF_8).length) + " · UTF-8");
+            choices.removeAllViews();
+            for (Channel channel : Channel.values()) {
+                boolean enabled = channel.supports(candidate) && (channel != Channel.FLASH ||
+                        getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_FLASH));
+                String reason = candidate == null ? channel.hint : !enabled ?
+                        channel == Channel.FLASH ? (candidate.kind != Protocol.Kind.CODE ? "Для кода длиной 1 Б" : "Фонарик недоступен") :
+                                "Допустимый размер для звука — до 256 Б" : channel.hint;
+                ui.add(choices, method(channel, enabled, mode == channel && enabled, reason, () -> {
+                    mode = channel;
+                    redrawComposeMethods(choices, next);
+                }), 7);
+            }
+            next.setEnabled(!loadingFile && mode.supports(candidate) &&
+                    (mode != Channel.FLASH || getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_FLASH)));
+            next.setAlpha(next.isEnabled() ? 1f : .42f);
+            next.setText(mode == Channel.QR ? "Продолжить по QR" : mode == Channel.SOUND ? "Продолжить со звуком" : "Продолжить со вспышками");
+        };
+        choices.setTag(update);
+        if (input != null) input.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int n) {
+                if (kind == Protocol.Kind.CODE) code = s.toString();
+                else text = s.toString();
+                update.run();
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+        update.run();
+    }
+
+    private void redrawComposeMethods(LinearLayout choices, TextView next) {
+        Runnable render = (Runnable) choices.getTag();
+        if (render != null) render.run();
+        next.announceForAccessibility(mode.label);
+    }
+
+    private Protocol.Payload draft() {
+        if (kind == Protocol.Kind.FILE) return file;
+        if (kind == Protocol.Kind.CODE) {
+            if (!code.matches("[0-9a-fA-F]{2}")) return null;
+            return new Protocol.Payload(kind, "Код", new byte[]{(byte) Integer.parseInt(code, 16)});
+        }
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length < 1 || bytes.length > Protocol.MAX_FILE) return null;
+        return new Protocol.Payload(kind, "Сообщение", bytes);
+    }
+
+    private LinearLayout method(Channel channel, boolean enabled, boolean selected, String hint, Runnable select) {
+        LinearLayout row = ui.row();
+        int fill = selected ? 0xff2a3433 : PANEL;
+        row.setBackground(ui.card(fill, selected ? channel.color : LINE, 14));
+        ui.inset(row, 11, 10);
+        row.setMinimumHeight(ui.dp(62));
+        TextView glyph = ui.text(channel.icon, 18, channel.color, true);
+        glyph.setGravity(Gravity.CENTER);
+        glyph.setBackground(ui.card(0xff2c3b3d, 0, 9));
+        row.addView(glyph, new LinearLayout.LayoutParams(ui.dp(34), ui.dp(34)));
+        LinearLayout label = ui.col();
+        ui.add(label, ui.text(channel.label, 14, INK, true), 0);
+        ui.add(label, ui.text(channel.route + "\n" + hint, 11, MUTED, false), 3);
+        LinearLayout.LayoutParams pos = new LinearLayout.LayoutParams(0, -2, 1);
+        pos.leftMargin = ui.dp(9);
+        row.addView(label, pos);
+        row.addView(ui.text(selected ? "✓" : enabled ? "›" : "—", 17, enabled ? channel.color : MUTED, true));
+        if (enabled) {
+            row.setFocusable(true);
+            row.setOnClickListener(v -> select.run());
+        }
+        row.setContentDescription(channel.label + ". " + hint + (selected ? ". Выбран" : ""));
+        return row;
+    }
+
+    private LinearLayout segments(String[] segments, int selected, java.util.function.IntConsumer select) {
+        LinearLayout group = ui.row();
+        ui.inset(group, 4, 4);
+        group.setBackground(ui.card(0xff172529, LINE, 12));
+        for (int i = 0; i < segments.length; i++) {
+            int index = i;
+            TextView segment = ui.button(segments[i], i == selected ? GOLD : MUTED,
+                    i == selected ? 0xff384234 : Color.TRANSPARENT, () -> select.accept(index));
+            segment.setTextSize(12);
+            segment.setMinHeight(ui.dp(43));
+            segment.setSelected(i == selected);
+            group.addView(segment, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        return group;
+    }
+
+    private LinearLayout payloadCard(Protocol.Payload payload) {
+        String label = payload.kind == Protocol.Kind.FILE ? "ФАЙЛ · " + Measures.size(payload.bytes.length) :
+                payload.kind == Protocol.Kind.CODE ? "КОД · 1 Б" : "СООБЩЕНИЕ · " + Measures.size(payload.bytes.length);
+        LinearLayout card = ui.tile(PANEL, LINE, 15);
+        ui.add(card, ui.label(label, MUTED), 0);
+        TextView name = ui.text(payload.preview(), payload.kind == Protocol.Kind.CODE ? 29 : 16, INK, true);
+        name.setMaxLines(6);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        if (payload.kind == Protocol.Kind.CODE) name.setTypeface(Typeface.MONOSPACE);
+        ui.add(card, name, 6);
+        return card;
+    }
+
+    private void prepare() {
+        endSession();
+        if (outgoing == null || !mode.supports(outgoing)) { compose(); return; }
+        screen(Page.PREPARE, "Подготовка", mode);
+        switch (mode) {
+            case QR -> {
+                heading("Файл на экране", "На втором телефоне выберите «Принять» → «QR-коды».");
+                ui.add(body, payloadCard(outgoing), 13);
+                ui.add(body, info("Экран → камера", "Держите QR-код в рамке до подтверждения на телефоне получателя.",
+                        GOLD, PANEL, LINE), 10);
+                footer("Показать QR-коды", GOLD, this::transmit, "Сменить способ", this::compose);
+            }
+            case SOUND -> {
+                heading("Передать звуком", "Положите телефоны рядом, динамиком к микрофону.");
+                ui.add(body, payloadCard(outgoing), 13);
+                ui.add(body, info("Выход · динамик телефона", "Отсоедините наушники. Сначала откройте приём звука на втором телефоне.",
+                        mode.color, AUDIO_PANEL, 0xff514764), 10);
+                footer("Воспроизвести сигнал", mode.color, this::transmit, "Сменить способ", this::compose);
+            }
+            case FLASH -> {
+                heading("Передать вспышками", "Поверните фонарик к камере второго телефона.");
+                ui.add(body, payloadCard(outgoing), 13);
+                ui.add(body, info(probeShown ? "Импульс подан" : "Пробный режим", probeShown ?
+                                "Убедитесь, что получатель увидел источник света в метке." :
+                                "На получателе откройте «Вспышки». Начните с одного пробного импульса.",
+                        mode.color, OPTICAL_PANEL, 0xff476776), 10);
+                footer(probeShown ? "Передать код" : "Подать пробный импульс", mode.color,
+                        () -> withPermission(Manifest.permission.CAMERA, probeShown ? this::transmit : this::probe),
+                        probeShown ? "Повторить пробный импульс" : "Сменить способ",
+                        probeShown ? () -> withPermission(Manifest.permission.CAMERA, this::probe) : this::compose);
+            }
+        }
+    }
+
+    private void probe() {
+        endSession();
+        probeInFlight = true;
+        screen(Page.TRANSMIT, "Пробный импульс", Channel.FLASH);
+        heading("Проверяем фонарик", "Камера второго телефона должна смотреть на источник света.");
+        footer("Остановить", PANEL, this::prepare, null, null);
+        startSession();
+        session.sendFlash((byte) 0, true);
+    }
+
+    private void transmit() {
+        endSession();
+        probeInFlight = false;
+        screen(Page.TRANSMIT, "Отправка", mode);
+        switch (mode) {
+            case QR -> {
+                heading("Покажите QR-коды", "Наведите камеру второго телефона на этот экран.");
+                LinearLayout signal = ui.tile(0xff242921, 0xff635341, 20);
+                signal.setGravity(Gravity.CENTER_HORIZONTAL);
+                qrImage = new ImageView(this);
+                qrImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                qrImage.setContentDescription("QR-код передачи");
+                ui.addFixed(signal, qrImage, 222, 0);
+                stageStatus = ui.label("Готовим кадры…", GOLD);
+                ui.add(signal, stageStatus, 10);
+                ui.add(body, signal, 13);
+            }
+            case SOUND -> {
+                heading("Звучит сигнал", "Приёмник слушает тоны на втором телефоне.");
+                audioPanel(false);
+                timer = ui.text("0,00 с", 26, INK, true);
+                ui.add(body, timer, 12);
+            }
+            case FLASH -> {
+                heading("Идут вспышки", "Держите фонарик в поле зрения камеры.");
+                LinearLayout optical = ui.tile(OPTICAL_PANEL, 0xff476776, 18);
+                stageStatus = ui.label("Готовим фонарик…", mode.color);
+                ui.add(optical, stageStatus, 0);
+                ImageView art = new ImageView(this);
+                art.setImageResource(R.drawable.lens);
+                art.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                ui.addFixed(optical, art, 106, 9);
+                opticalBar = new Design.Meter(this, mode.color, false);
+                opticalBar.segments(0, 8);
+                ui.addFixed(optical, opticalBar, 11, 12);
+                ui.add(body, optical, 13);
+            }
+        }
+        ui.add(body, payloadCard(outgoing), 12);
+        ui.add(body, ui.text("Подтверждение результата появится у получателя.", 12, MUTED, false), 10);
+        footer(mode == Channel.QR ? "Завершить показ" : mode == Channel.SOUND ? "Остановить звук" : "Остановить вспышки",
+                mode == Channel.QR ? PANEL : mode.color, this::transmitDone, null, null);
+        startSession();
+        HardwareSession active = session;
+        if (mode == Channel.QR) {
+            WindowManager.LayoutParams attributes = getWindow().getAttributes();
+            attributes.screenBrightness = .94f;
+            getWindow().setAttributes(attributes);
+            active.sendQr(outgoing);
+        } else if (mode == Channel.SOUND) {
+            active.sendSound(outgoing);
+        } else {
+            active.sendFlash(outgoing.bytes[0], false);
+        }
+    }
+
+    private void receivePicker() {
+        endSession();
+        screen(Page.RECEIVE, "Принять", mode);
+        heading("Выберите способ", "Используйте тот же способ, что и отправитель.");
+        for (Channel channel : Channel.values()) {
+            ui.add(body, method(channel, true, mode == channel, channel.hint, () -> {
+                mode = channel;
+                receivePicker();
+            }), 10);
+        }
+        ui.add(body, info(mode == Channel.SOUND ? "Для звука нужен микрофон" : "Для приёма нужна камера",
+                "Системный запрос появится при первом запуске приёма.", mode.color, PANEL, LINE), 12);
+        footer(mode == Channel.SOUND ? "Открыть микрофон" : "Открыть камеру", mode.color, this::beginListening, null, null);
+    }
+
+    private void beginListening() {
+        withPermission(mode == Channel.SOUND ? Manifest.permission.RECORD_AUDIO : Manifest.permission.CAMERA, this::listen);
+    }
+
+    private void withPermission(String permission, Runnable action) {
+        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) action.run();
+        else {
+            permissionAction = action;
+            permit.launch(permission);
+        }
+    }
+
+    private void listen() {
+        endSession();
+        screen(Page.LISTEN, "Приём", mode);
+        receiveStarted = SystemClock.uptimeMillis();
+        didHaptic = false;
+        if (mode == Channel.SOUND) {
+            heading("Слушаем сигнал", "Поднесите микрофон к динамику отправителя.");
+            audioPanel(true);
+            progressCard("Звуковые блоки");
+        } else {
+            heading(mode == Channel.QR ? "Держите QR в рамке" : "Держите свет в метке",
+                    mode == Channel.QR ? "Коснитесь изображения для фокусировки." :
+                            "Сначала попросите отправителя дать пробный импульс.");
+        }
+        PreviewView camera = null;
+        if (mode != Channel.SOUND) {
+            boolean flash = mode == Channel.FLASH;
+            FrameLayout view = new FrameLayout(this);
+            view.setBackground(ui.card(OPTICAL_PANEL, LINE, 19));
+            view.setClipToOutline(true);
+            camera = new PreviewView(this);
+            camera.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
+            camera.setScaleType(PreviewView.ScaleType.FIT_CENTER);
+            camera.setContentDescription(flash ? "Камера для считывания вспышек" : "Камера для считывания QR-кода");
+            view.addView(camera, new FrameLayout.LayoutParams(-1, -1));
+            view.addView(new Design.Reticle(this, flash), new FrameLayout.LayoutParams(-1, -1));
+            ui.addFixed(body, view, flash ? 197 : 232, 13);
+            if (flash) {
+                LinearLayout info = ui.tile(OPTICAL_PANEL, 0xff476776, 16);
+                opticalStatus = ui.text("Ждём пробный импульс", 14, mode.color, true);
+                opticalBar = new Design.Meter(this, mode.color, false);
+                opticalBar.segments(0, 8);
+                bitLabel = ui.text("·   ·   ·   ·   ·   ·   ·   ·", 15, mode.color, true);
+                bitLabel.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                ui.add(info, opticalStatus, 0);
+                ui.addFixed(info, opticalBar, 10, 9);
+                ui.add(info, bitLabel, 8);
+                ui.add(body, info, 11);
+            }
+            progressCard(flash ? "Фонарик → камера" : "Собираем файл");
+        }
+        footer("Отменить приём", PANEL, () -> {
+            recordFailure("Приём отменён");
+            receivePicker();
+        }, null, null);
+        startSession();
+        HardwareSession active = session;
+        if (mode == Channel.SOUND) active.receiveSound();
+        else active.receiveCamera(this, camera, mode);
+        handler.postDelayed(() -> {
+            if (session == active && page == Page.LISTEN) {
+                failScreen(mode == Channel.SOUND ? "Не удалось распознать звук. Поднесите телефоны ближе и уберите шум." :
+                        mode == Channel.FLASH ? "Код не принят. Проверьте фон, положение фонарика и повторите." :
+                                "Время вышло. Поместите весь QR-код в рамку и попросите снова показать кадры.", true);
+            }
+        }, mode == Channel.FLASH ? 75_000 : 180_000);
+    }
+
+    private void progressCard(String label) {
+        LinearLayout p = ui.tile(GOOD_PANEL, 0xff39534a, 15);
+        progressText = ui.text(label, 14, INK, true);
+        packetBar = new Design.Meter(this, MINT, false);
+        packetBar.segments(0, 12);
+        ui.add(p, progressText, 0);
+        ui.addFixed(p, packetBar, 9, 8);
+        ui.add(body, p, 11);
+    }
+
+    private void audioPanel(boolean receive) {
+        LinearLayout audio = ui.tile(AUDIO_PANEL, 0xff514764, 18);
+        stageStatus = ui.label(receive ? "Включаем микрофон…" : "Готовим сигнал…", Channel.SOUND.color);
+        ui.add(audio, stageStatus, 0);
+        wave = new Design.Meter(this, Channel.SOUND.color, true);
+        ui.addFixed(audio, wave, receive ? 99 : 115, 9);
+        if (receive) {
+            micStatus = ui.text("Вход микрофона", 11, MUTED, false);
+            micBar = new Design.Meter(this, Channel.SOUND.color, false);
+            noiseStatus = ui.text("Фоновый уровень", 11, MUTED, false);
+            noiseBar = new Design.Meter(this, ERROR, false);
+            dataStatus = ui.text("Тоны передачи · ждём блок", 11, MUTED, false);
+            ui.add(audio, micStatus, 8);
+            ui.addFixed(audio, micBar, 7, 4);
+            ui.add(audio, dataStatus, 8);
+            ui.add(audio, noiseStatus, 8);
+            ui.addFixed(audio, noiseBar, 7, 4);
+        }
+        ui.add(body, audio, 13);
+    }
+
+    private void startSession() {
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        long started = SystemClock.uptimeMillis();
+        session = new HardwareSession(this, new HardwareSession.Events() {
+            @Override public void qr(Bitmap bitmap) { if (qrImage != null) qrImage.setImageBitmap(bitmap); }
+            @Override public void progress(int current, int total, String label) {
+                if (stageStatus != null) stageStatus.setText(label);
+                if (progressText != null) progressText.setText(total > 0 ? label + " · " + current + " из " + total : label);
+                if (packetBar != null) packetBar.segments(current, total == 0 ? 12 : total);
+                if (opticalBar != null && page == Page.TRANSMIT) opticalBar.segments(current, 8);
+                if (dataStatus != null && current > 0) dataStatus.setText("Тоны передачи · блок распознан");
+                if (page == Page.LISTEN && current > 0) firstHaptic();
+            }
+            @Override public void audio(float[] levels, float volume, float noise) {
+                if (wave != null) wave.wave(levels);
+                if (micBar != null) micBar.segments(Math.round(volume * 12), 12);
+                if (noiseBar != null) noiseBar.segments(Math.round(noise * 12), 12);
+                if (micStatus != null) micStatus.setText("Вход микрофона · " + (volume < .025f ? "тихо" : "есть звук"));
+                if (noiseStatus != null) noiseStatus.setText("Фоновый уровень · " + (noise < .2f ? "низкий" : "повышенный"));
+                if (timer != null) timer.setText(Measures.time(SystemClock.uptimeMillis() - started));
+            }
+            @Override public void optical(float contrast, boolean pulse, int count, int prefix, boolean corrupted) {
+                if (opticalStatus != null) opticalStatus.setText(corrupted ? "Код повреждён · повторите передачу" :
+                        count > 0 ? "Распознано " + count + " из 8 бит" : pulse ? "Источник обнаружен" :
+                                contrast > 180 ? "Яркий фон · измените угол" : "Ждём пробный импульс");
+                if (opticalBar != null) opticalBar.segments(count, 8);
+                if (bitLabel != null) {
+                    StringBuilder bits = new StringBuilder();
+                    for (int i = 0; i < 8; i++) {
+                        if (i > 0) bits.append("   ");
+                        bits.append(i < count ? Long.toString((prefix >>> (count - 1 - i)) & 1) : "·");
+                    }
+                    bitLabel.setText(bits);
+                }
+                if (pulse) firstHaptic();
+            }
+            @Override public void received(Protocol.Payload payload, long millis) { accept(payload, millis); }
+            @Override public void finished() {
+                if (page == Page.TRANSMIT && mode == Channel.FLASH && probeInFlight) {
+                    probeInFlight = false;
+                    probeShown = true;
+                    prepare();
+                } else transmitDone();
+            }
+            @Override public void error(String message) { failScreen(message, page == Page.LISTEN); }
+        });
+    }
+
+    private void firstHaptic() {
+        if (didHaptic) return;
+        didHaptic = true;
+        root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+    }
+
+    private void endSession() {
+        if (session == null) return;
+        session.close();
+        session = null;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        WindowManager.LayoutParams attributes = getWindow().getAttributes();
+        attributes.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+        getWindow().setAttributes(attributes);
+    }
+
+    private void transmitDone() {
+        endSession();
+        screen(Page.PREPARE, "Отправка", mode);
+        heading("Передача завершена", "Проверьте результат на телефоне получателя.");
+        footer("На главную", mode.color, this::home, "Подготовить повтор", this::prepare);
+    }
+
+    private void accept(Protocol.Payload payload, long millis) {
+        endSession();
+        receiveStarted = 0;
+        incoming = payload;
+        savedUri = null;
+        saving = false;
+        errorMessage = "";
+        receiveMs = millis;
+        String name = payload.kind == Protocol.Kind.CODE ? "Код " + payload.preview() : payload.name;
+        try {
+            receiveId = journal.add(mode, name, payload.bytes.length, millis, true,
+                    mode == Channel.FLASH ? "CRC-8 совпал" : "SHA-256 совпал");
+        } catch (RuntimeException failure) {
+            receiveId = 0;
+            errorMessage = "Данные приняты. Журнал недоступен.";
+        }
+        result();
+    }
+
+    private void result() {
+        if (incoming == null) { home(); return; }
+        screen(Page.RESULT, "Результат", mode);
+        Protocol.Payload payload = incoming;
+        boolean isFile = payload.kind == Protocol.Kind.FILE;
+        LinearLayout confirmation = ui.col();
+        confirmation.setGravity(Gravity.CENTER_HORIZONTAL);
+        TextView seal = ui.text("✓", 36, MINT, true);
+        seal.setGravity(Gravity.CENTER);
+        seal.setBackground(ui.card(GOOD_PANEL, 0xff527763, 80));
+        LinearLayout.LayoutParams sealSize = new LinearLayout.LayoutParams(ui.dp(83), ui.dp(83));
+        sealSize.topMargin = ui.dp(12);
+        confirmation.addView(seal, sealSize);
+        TextView title = ui.text(isFile ? savedUri != null ? "Файл сохранён" : "Файл принят" :
+                payload.kind == Protocol.Kind.CODE ? "Код принят" : "Сообщение принято", 29, INK, true);
+        title.setGravity(Gravity.CENTER);
+        ui.add(confirmation, title, 14);
+        TextView subtitle = ui.text(Measures.size(payload.bytes.length) + " · " + Measures.time(receiveMs) +
+                " · " + Measures.rate(payload.bytes.length, receiveMs), 13, MUTED, false);
+        subtitle.setGravity(Gravity.CENTER);
+        ui.add(confirmation, subtitle, 6);
+        ui.add(body, confirmation, 0);
+        ui.add(body, payloadCard(payload), 17);
+        ui.add(body, info("✓ Целостность подтверждена", mode == Channel.FLASH ? "CRC-8 совпал" :
+                "SHA-256 совпал · " + Protocol.hashLabel(payload), MINT, GOOD_PANEL, 0xff39534a), 11);
+        if (!errorMessage.isEmpty()) ui.add(body, info("Сохранение и журнал", errorMessage, ERROR, BAD_PANEL, BAD_LINE), 10);
+        if (isFile) {
+            if (savedUri != null) {
+                String location = savedUri.getLastPathSegment();
+                ui.add(body, info("Копия сохранена", location != null && location.startsWith("primary:Download/") ?
+                        "Папка «Загрузки»" : "В расположении, выбранном при сохранении", MINT, GOOD_PANEL, 0xff39534a), 10);
+            }
+            footer(saving ? "Сохраняем…" : savedUri == null ? "Сохранить файл" : "Открыть файл", MINT,
+                    () -> {
+                        if (saving) return;
+                        if (savedUri == null) saveDocument(payload); else openDocument(payload);
+                    }, "В историю", () -> history(false));
+        } else {
+            footer(payload.kind == Protocol.Kind.CODE ? "Скопировать код" : "Скопировать текст", MINT,
+                    () -> {
+                        getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText(payload.name, payload.preview()));
+                        Toast.makeText(this, "Скопировано", Toast.LENGTH_SHORT).show();
+                    }, "В историю", () -> history(false));
+        }
+    }
+
+    private void saveDocument(Protocol.Payload payload) {
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType(Documents.mime(payload));
+        intent.putExtra(Intent.EXTRA_TITLE, payload.name);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        try { createDocument.launch(intent); }
+        catch (android.content.ActivityNotFoundException noPicker) {
+            errorMessage = "Системное приложение для сохранения файлов недоступно.";
+            result();
+        }
+    }
+
+    private void openDocument(Protocol.Payload payload) {
+        Intent intent = new Intent(Intent.ACTION_VIEW);
+        intent.setDataAndType(savedUri, Documents.mime(payload));
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try { startActivity(intent); }
+        catch (android.content.ActivityNotFoundException unsupported) {
+            if (Documents.mime(payload).startsWith("text/")) {
+                new android.app.AlertDialog.Builder(this).setTitle(payload.name)
+                        .setMessage(new String(payload.bytes, StandardCharsets.UTF_8)).setPositiveButton("Готово", null).show();
+            } else {
+                errorMessage = "На телефоне нет приложения для открытия этого типа файла.";
+                result();
+            }
+        }
+    }
+
+    private void recordFailure(String reason) {
+        if (receiveStarted == 0) return;
+        try {
+            journal.add(mode, "Попытка приёма", 0, SystemClock.uptimeMillis() - receiveStarted, false, reason);
+        } catch (RuntimeException ignored) {
+            Toast.makeText(this, "Не удалось сохранить запись в журнале", Toast.LENGTH_SHORT).show();
+        }
+        receiveStarted = 0;
+    }
+
+    private void failScreen(String message, boolean receiving) {
+        if (receiving) recordFailure(message);
+        endSession();
+        errorReceiving = receiving;
+        errorMessage = message;
+        screen(Page.ERROR, receiving ? "Приём" : "Отправка", mode);
+        ui.add(body, info(receiving ? "Не удалось принять данные" : "Не удалось передать данные",
+                message, ERROR, BAD_PANEL, BAD_LINE), 4);
+        boolean permission = message.startsWith("Нет доступа");
+        footer(permission ? "Открыть настройки" : "Повторить", mode.color,
+                permission ? () -> startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", getPackageName(), null))) : receiving ? this::beginListening : this::prepare,
+                "Выбрать другой способ", receiving ? this::receivePicker : this::compose);
+    }
+
+    private void history(boolean metrics) {
+        endSession();
+        screen(metrics ? Page.METRICS : Page.HISTORY, metrics ? "Метрики" : "История", null);
+        heading(metrics ? "Скорость по каналам" : "Попытки приёма", metrics ?
+                "Полезные данные ÷ время от запуска приёмника до проверки." : "Журнал хранится на этом телефоне.");
+        ui.add(body, segments(new String[]{"На устройстве", "Учебные"}, samples ? 1 : 0, i -> {
+            samples = i == 1;
+            history(metrics);
+        }), 12);
+        List<Journal.Attempt> rows;
+        try { rows = samples ? example() : journal.list(metrics ? 0 : 100); }
+        catch (RuntimeException failure) {
+            ui.add(body, info("Журнал недоступен", "Повторно откройте экран. Передача останется доступна.",
+                    ERROR, BAD_PANEL, BAD_LINE), 12);
+            return;
+        }
+        if (rows.isEmpty()) {
+            ui.add(body, info("Здесь появятся попытки", "Примите данные на этом телефоне. Журнал сохранится после закрытия приложения.",
+                    MINT, GOOD_PANEL, 0xff39534a), 13);
+            return;
+        }
+        if (metrics) metricRows(rows); else attemptRows(rows);
+    }
+
+    private void attemptRows(List<Journal.Attempt> rows) {
+        String[] labels = {"Все", "QR", "Звук", "Вспышки"};
+        ui.add(body, segments(labels, historyFilter == null ? 0 : historyFilter.ordinal() + 1, i -> {
+            historyFilter = i == 0 ? null : Channel.values()[i - 1];
+            history(false);
+        }), 8);
+        boolean shown = false;
+        for (Journal.Attempt row : rows) {
+            if (historyFilter != null && row.channel() != historyFilter) continue;
+            shown = true;
+            String when = samples ? "Учебный пример" : new SimpleDateFormat("dd.MM HH:mm", RU).format(row.date());
+            LinearLayout tile = info(row.channel().icon + "  " + row.name(),
+                    row.channel().label + " · " + when + " · " + (row.success() ? Measures.time(row.duration()) : "Сбой/отмена"),
+                    row.success() ? row.channel().color : ERROR, PANEL, LINE);
+            tile.setFocusable(true);
+            tile.setOnClickListener(view -> new android.app.AlertDialog.Builder(this).setTitle(row.name())
+                    .setMessage(row.channel().label + " · " + (row.bytes() > 0 ? Measures.size(row.bytes()) + " · " : "") +
+                            Measures.time(row.duration()) + "\n" + row.detail())
+                    .setPositiveButton("Готово", null).show());
+            ui.add(body, tile, 8);
+        }
+        if (!shown) ui.add(body, info("Попыток ещё нет", "Выберите все способы или запустите приём.", MUTED, PANEL, LINE), 12);
+    }
+
+    private void metricRows(List<Journal.Attempt> rows) {
+        int success = 0;
+        for (Journal.Attempt row : rows) if (row.success()) success++;
+        ui.add(body, info(String.format(RU, "%.0f%% · успешные приёмы", 100.0 * success / rows.size()),
+                success + " из " + rows.size() + " попыток", MINT, GOOD_PANEL, 0xff39534a), 12);
+        LinearLayout compare = ui.tile(PANEL, LINE, 14);
+        ui.add(compare, ui.text("Один и тот же байт A5", 14, INK, true), 0);
+        for (Channel channel : Channel.values()) {
+            List<Long> times = new ArrayList<>();
+            long bytes = 0;
+            long duration = 0;
+            for (Journal.Attempt row : rows) {
+                if (row.channel() != channel || !row.success()) continue;
+                times.add(row.duration());
+                bytes += row.bytes();
+                duration += row.duration();
+            }
+            if (times.isEmpty()) ui.add(body, info(channel.icon + "  " + channel.label, "Замеров приёма пока нет",
+                    channel.color, PANEL, LINE), 8);
+            else {
+                long median = Math.round(Measures.median(times.stream().mapToLong(v -> v).toArray()));
+                // Use the ratio of totals, rather than averaging throughput from unequal files.
+                String rate = Measures.rate(bytes, duration);
+                ui.add(body, info(channel.icon + "  " + channel.label + "   " + rate,
+                        times.size() + " усп. · медиана " + Measures.time(median), channel.color, PANEL, LINE), 8);
+            }
+            long[] paired = rows.stream().filter(r -> r.channel() == channel && r.success() && r.name().equals("Код A5"))
+                    .mapToLong(Journal.Attempt::duration).toArray();
+            long pairMedian = Math.round(Measures.median(paired));
+            String pairValue = paired.length == 0 ? "нет замера" : Measures.time(pairMedian) +
+                    "  ·  " + String.format(RU, "%.2f бит/с", 8000.0 / pairMedian);
+            ui.add(compare, ui.text(channel.label + "  ·  " + pairValue, 12, MUTED, false), 6);
+        }
+        ui.add(body, compare, 10);
+        ui.add(body, ui.text("Скорость канала — сумма полезных данных ÷ суммарное время успешных приёмов. " +
+                "Успех — проверено содержимое. Тайм-ауты и отмены входят в общее число попыток.", 12, MUTED, false), 10);
+    }
+
+    private static List<Journal.Attempt> example() {
+        return java.util.Arrays.asList(
+                new Journal.Attempt(1, 0, Channel.QR, "маршрут.txt", 4096, 3200, true, "Учебный пример SHA-256"),
+                new Journal.Attempt(2, 0, Channel.SOUND, "Сообщение", 46, 5750, true, "Учебный пример SHA-256"),
+                new Journal.Attempt(3, 0, Channel.FLASH, "Код A5", 1, 16000, true, "Учебный пример CRC-8"),
+                new Journal.Attempt(4, 0, Channel.SOUND, "Попытка приёма", 0, 180000, false, "Учебный тайм-аут"),
+                new Journal.Attempt(5, 0, Channel.QR, "Код A5", 1, 800, true, "Учебный прогон одного байта"),
+                new Journal.Attempt(6, 0, Channel.SOUND, "Код A5", 1, 2000, true, "Учебный прогон одного байта"));
+    }
+
+    private void hideKeyboard() {
+        getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
+    }
+
+    private void back() {
+        switch (page) {
+            case HOME -> finish();
+            case COMPOSE, RECEIVE, RESULT, HISTORY, METRICS -> home();
+            case PREPARE -> compose();
+            case TRANSMIT -> prepare();
+            case LISTEN -> {
+                recordFailure("Приём отменён");
+                receivePicker();
+            }
+            case ERROR -> { if (errorReceiving) receivePicker(); else compose(); }
+        }
+    }
+
+    @Override protected void onStop() {
+        super.onStop();
+        if (session == null) return;
+        boolean waiting = page == Page.LISTEN;
+        if (waiting) recordFailure("Приём остановлен при сворачивании");
+        endSession();
+        if (waiting) receivePicker(); else prepare();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (page != Page.ERROR || !errorMessage.startsWith("Нет доступа")) return;
+        String permission = mode == Channel.SOUND ? Manifest.permission.RECORD_AUDIO : Manifest.permission.CAMERA;
+        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
+            if (errorReceiving) receivePicker(); else prepare();
+        }
+    }
+
+    @Override protected void onDestroy() {
+        endSession();
+        handler.removeCallbacksAndMessages(null);
+        io.execute(journal::close);
+        io.shutdown();
+        super.onDestroy();
+    }
+}
