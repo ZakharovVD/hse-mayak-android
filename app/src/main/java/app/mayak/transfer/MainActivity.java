@@ -695,7 +695,7 @@ public final class MainActivity extends ComponentActivity {
                 ui.add(info, bitLabel, 8);
                 ui.add(body, info, 11);
             }
-            progressCard(flash ? "Фонарик → камера" : "Собираем файл");
+            if (!flash) progressCard("Собираем файл");
         }
         footer("Отменить приём", PANEL, () -> {
             recordFailure("Приём отменён");
@@ -753,6 +753,7 @@ public final class MainActivity extends ComponentActivity {
             @Override public void progress(int current, int total, String label) {
                 if (stageStatus != null) stageStatus.setText(label);
                 if (progressText != null) progressText.setText(total > 0 ? label + " · " + current + " из " + total : label);
+                if (opticalStatus != null && total == 0) opticalStatus.setText(label);
                 if (packetBar != null) packetBar.segments(current, total == 0 ? 12 : total);
                 if (opticalBar != null && page == Page.TRANSMIT) opticalBar.segments(current, 8);
                 if (dataStatus != null && current > 0) dataStatus.setText("Тоны передачи · блок распознан");
@@ -768,7 +769,8 @@ public final class MainActivity extends ComponentActivity {
             }
             @Override public void optical(float contrast, boolean pulse, int count, int prefix, boolean corrupted) {
                 if (opticalStatus != null) opticalStatus.setText(corrupted ? "Код повреждён · повторите передачу" :
-                        count > 0 ? "Распознано " + count + " из 8 бит" : pulse ? "Источник обнаружен" :
+                        count == 8 ? "Проверяем контрольную сумму" :
+                                count > 0 ? "Распознано " + count + " из 8 бит" : pulse ? "Источник обнаружен" :
                                 contrast > 180 ? "Яркий фон · измените угол" : "Ждём пробный импульс");
                 if (opticalBar != null) opticalBar.segments(count, 8);
                 if (bitLabel != null) {
