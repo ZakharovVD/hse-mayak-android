@@ -86,8 +86,8 @@ public final class MainActivity extends ComponentActivity {
     private HardwareSession session;
     private Runnable permissionAction;
     private TextView stageStatus, progressText, micStatus, noiseStatus, dataStatus, opticalStatus, timer;
-    private Design.Meter wave, packetBar, micBar, noiseBar, opticalBar;
-    private TextView bitLabel;
+    private Design.Meter wave, packetBar, micBar, noiseBar;
+    private SignalArtwork.Bits opticalBits;
     private ImageView qrImage;
     private boolean didHaptic;
 
@@ -226,18 +226,19 @@ public final class MainActivity extends ComponentActivity {
             return insets;
         });
         LinearLayout header = ui.row();
-        ui.inset(header, 17, 6);
+        ui.inset(header, 18, 6);
         if (target == Page.HOME) {
-            TextView logo = ui.text("◔", 23, GOLD, true);
-            logo.setGravity(Gravity.CENTER);
+            View logo = new SignalArtwork.Icon(this, SignalArtwork.Mark.BEACON, GOLD, 20);
             logo.setBackground(ui.card(0xff382919, 0xff5b4833, 9));
             header.addView(logo, new LinearLayout.LayoutParams(ui.dp(33), ui.dp(33)));
         } else if (target != Page.HISTORY && target != Page.METRICS) {
-            TextView arrow = ui.button("‹", INK, PANEL, this::back);
-            arrow.setTextSize(22);
+            FrameLayout arrow = new FrameLayout(this);
+            arrow.addView(new SignalArtwork.Icon(this, SignalArtwork.Mark.BACK, INK, 18),
+                    new FrameLayout.LayoutParams(ui.dp(33), ui.dp(33), Gravity.CENTER));
+            arrow.setBackground(ui.ripple(ui.card(PANEL, LINE, 12), 12));
             arrow.setContentDescription("Назад");
-            arrow.setPadding(0, 0, 0, 0);
-            arrow.setMinHeight(0);
+            arrow.setFocusable(true);
+            arrow.setOnClickListener(v -> back());
             header.addView(arrow, new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
         }
         TextView titleView = ui.text(title, 19, INK, true);
@@ -245,10 +246,7 @@ public final class MainActivity extends ComponentActivity {
         if (header.getChildCount() > 0) titleParams.leftMargin = ui.dp(11);
         header.addView(titleView, titleParams);
         if (badge != null) {
-            TextView channel = ui.label(badge.icon + "  " + badge.label, badge.color);
-            channel.setBackground(ui.card(PANEL, LINE, 8));
-            ui.inset(channel, 8, 6);
-            header.addView(channel, new LinearLayout.LayoutParams(-2, -2));
+            header.addView(channelChip(badge, false), new LinearLayout.LayoutParams(-2, -2));
         }
         root.addView(header, new LinearLayout.LayoutParams(-1, ui.dp(56)));
         ScrollView scroll = new ScrollView(this);
@@ -256,32 +254,50 @@ public final class MainActivity extends ComponentActivity {
         scroll.setClipToPadding(false);
         scroll.setVerticalScrollBarEnabled(false);
         body = ui.col();
-        body.setPadding(ui.dp(17), ui.dp(10), ui.dp(17), ui.dp(15));
+        body.setPadding(ui.dp(18), ui.dp(10), ui.dp(18), ui.dp(15));
         scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         if (target == Page.HOME || target == Page.HISTORY || target == Page.METRICS) navigation();
         setContentView(root);
         ViewCompat.requestApplyInsets(root);
-        stageStatus = progressText = micStatus = noiseStatus = dataStatus = opticalStatus = timer = bitLabel = null;
-        wave = packetBar = micBar = noiseBar = opticalBar = null;
+        stageStatus = progressText = micStatus = noiseStatus = dataStatus = opticalStatus = timer = null;
+        wave = packetBar = micBar = noiseBar = null;
+        opticalBits = null;
         qrImage = null;
     }
 
     private void navigation() {
         LinearLayout nav = ui.row();
         ui.inset(nav, 11, 5);
-        nav.setBackgroundColor(0xff141f23);
+        nav.setBackgroundColor(0xff152125);
+        View divider = new View(this);
+        divider.setBackgroundColor(LINE);
+        root.addView(divider, new LinearLayout.LayoutParams(-1, ui.dp(1)));
         Page[] pages = {Page.HOME, Page.HISTORY, Page.METRICS};
-        String[] titles = {"⌂\nГлавная", "↶\nИстория", "▥\nМетрики"};
+        String[] titles = {"Главная", "История", "Метрики"};
+        SignalArtwork.Mark[] marks = {SignalArtwork.Mark.HOME, SignalArtwork.Mark.HISTORY, SignalArtwork.Mark.METRICS};
         for (int i = 0; i < pages.length; i++) {
             Page item = pages[i];
-            TextView button = ui.button(titles[i], item == page ? GOLD : MUTED,
-                    item == page ? 0xff30271f : Color.TRANSPARENT, () -> {
-                        if (item == Page.HOME) home(); else history(item == Page.METRICS);
-                    });
-            button.setTextSize(12);
-            button.setSelected(item == page);
-            button.setContentDescription(titles[i].substring(titles[i].indexOf('\n') + 1));
+            boolean selected = item == page;
+            int ink = selected ? GOLD : MUTED;
+            LinearLayout button = ui.col();
+            button.setGravity(Gravity.CENTER);
+            button.setMinimumHeight(ui.dp(49));
+            ui.inset(button, 3, 5);
+            button.setBackground(ui.ripple(ui.card(selected ? 0xff342a20 : Color.TRANSPARENT,
+                    selected ? 0xff49392a : 0, 12), 12));
+            button.addView(new SignalArtwork.Icon(this, marks[i], ink, 17),
+                    new LinearLayout.LayoutParams(ui.dp(22), ui.dp(22)));
+            TextView label = ui.text(titles[i], 11, ink, selected);
+            label.setGravity(Gravity.CENTER);
+            label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            button.addView(label);
+            button.setSelected(selected);
+            button.setContentDescription(titles[i]);
+            button.setFocusable(true);
+            button.setOnClickListener(v -> {
+                if (item == Page.HOME) home(); else history(item == Page.METRICS);
+            });
             LinearLayout.LayoutParams pos = new LinearLayout.LayoutParams(0, -2, 1);
             pos.setMargins(ui.dp(2), 0, ui.dp(2), 0);
             nav.addView(button, pos);
@@ -290,7 +306,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void heading(String title, String summary) {
-        TextView titleView = ui.text(title, 29, INK, true);
+        TextView titleView = ui.text(title, 30, INK, true);
         titleView.setLetterSpacing(-.038f);
         ViewCompat.setAccessibilityHeading(titleView, true);
         ui.add(body, titleView, 0);
@@ -301,7 +317,10 @@ public final class MainActivity extends ComponentActivity {
         body.addView(new View(this), new LinearLayout.LayoutParams(-1, ui.dp(12), 1));
         boolean darkText = tint != PANEL && tint != Color.TRANSPARENT;
         ui.add(body, ui.button(main, darkText ? DARK : INK, tint, action), 12);
-        if (secondary != null) ui.add(body, ui.button(secondary, MUTED, Color.TRANSPARENT, alternative), 4);
+        if (secondary != null) {
+            int background = page == Page.RESULT || page == Page.ERROR ? PANEL : Color.TRANSPARENT;
+            ui.add(body, ui.button(secondary, background == PANEL ? INK : MUTED, background, alternative), 7);
+        }
     }
 
     private LinearLayout info(String title, String note, int tone, int background, int border) {
@@ -316,6 +335,7 @@ public final class MainActivity extends ComponentActivity {
         screen(Page.HOME, "Маяк", null);
         FrameLayout banner = new FrameLayout(this);
         banner.setBackground(ui.card(PANEL, LINE, 23));
+        banner.setForeground(ui.card(Color.TRANSPARENT, LINE, 23));
         banner.setClipToOutline(true);
         ImageView art = new ImageView(this);
         art.setImageResource(R.drawable.lens);
@@ -333,31 +353,49 @@ public final class MainActivity extends ComponentActivity {
         ui.add(copy, big, 0);
         ui.add(copy, ui.text("Светом или звуком между телефонами", 13, MUTED, false), 7);
         banner.addView(copy, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
-        ui.addFixed(body, banner, 230, 0);
+        ui.addFixed(body, banner, 244, 0);
         LinearLayout pills = ui.row();
         for (Channel channel : Channel.values()) {
-            TextView p = ui.label(channel.icon + "  " + channel.label, channel.color);
-            p.setGravity(Gravity.CENTER);
-            p.setBackground(ui.card(PANEL, 0, 8));
-            ui.inset(p, 2, 5);
+            LinearLayout p = channelChip(channel, true);
             LinearLayout.LayoutParams pos = new LinearLayout.LayoutParams(0, -2, 1);
             pos.setMargins(ui.dp(2), 0, ui.dp(2), 0);
             pills.addView(p, pos);
         }
         ui.add(body, pills, 10);
-        ui.add(body, tileAction("↗", "Отправить", "Файл, текст или код", GOLD, this::compose), 13);
-        ui.add(body, tileAction("↙", "Принять", "Выбрать способ приёма", PANEL, this::receivePicker), 9);
+        ui.add(body, tileAction(SignalArtwork.Mark.SEND, "Отправить", "Файл, текст или код", GOLD, this::compose), 13);
+        ui.add(body, tileAction(SignalArtwork.Mark.RECEIVE, "Принять", "Выбрать способ приёма", PANEL, this::receivePicker), 9);
     }
 
-    private LinearLayout tileAction(String glyph, String title, String subtitle, int color, Runnable action) {
+    private LinearLayout channelChip(Channel channel, boolean fill) {
+        LinearLayout chip = ui.row();
+        chip.setGravity(Gravity.CENTER);
+        int tint = channel.color;
+        chip.setBackground(ui.card(SignalArtwork.tint(tint, fill ? 27 : 12), SignalArtwork.tint(tint, 40), 8));
+        ui.inset(chip, fill ? 3 : 8, 5);
+        chip.addView(new SignalArtwork.Icon(this, SignalArtwork.mark(channel), tint, 11),
+                new LinearLayout.LayoutParams(ui.dp(15), ui.dp(15)));
+        TextView label = ui.label(channel.label, tint);
+        label.setLetterSpacing(0);
+        LinearLayout.LayoutParams pos = new LinearLayout.LayoutParams(-2, -2);
+        pos.leftMargin = ui.dp(4);
+        chip.addView(label, pos);
+        return chip;
+    }
+
+    private View insetIcon(SignalArtwork.Mark mark, int color, int fill, int size) {
+        View icon = new SignalArtwork.Icon(this, mark, color, size);
+        icon.setBackground(ui.card(fill, 0, 10));
+        return icon;
+    }
+
+    private LinearLayout tileAction(SignalArtwork.Mark glyph, String title, String subtitle, int color, Runnable action) {
         int ink = color == GOLD ? DARK : INK;
         LinearLayout row = ui.row();
-        row.setBackground(ui.card(color, color == GOLD ? GOLD : LINE, 15));
-        row.setMinimumHeight(ui.dp(60));
+        row.setBackground(ui.ripple(color == GOLD ? ui.surface(0xffffd29e, 0xffffbc76, GOLD, 16) :
+                ui.surface(0xff203239, PANEL, LINE, 16), 16));
+        row.setMinimumHeight(ui.dp(62));
         ui.inset(row, 11, 8);
-        TextView icon = ui.text(glyph, 21, color == GOLD ? DARK : MINT, true);
-        icon.setGravity(Gravity.CENTER);
-        icon.setBackground(ui.card(color == GOLD ? 0xffeba966 : 0xff25423a, 0, 10));
+        View icon = insetIcon(glyph, color == GOLD ? DARK : MINT, color == GOLD ? 0xffeba966 : 0xff25423a, 19);
         row.addView(icon, new LinearLayout.LayoutParams(ui.dp(35), ui.dp(35)));
         LinearLayout copy = ui.col();
         ui.add(copy, ui.text(title, 16, ink, true), 0);
@@ -365,7 +403,8 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout.LayoutParams text = new LinearLayout.LayoutParams(0, -2, 1);
         text.leftMargin = ui.dp(10);
         row.addView(copy, text);
-        row.addView(ui.text("›", 20, ink, true));
+        row.addView(new SignalArtwork.Icon(this, SignalArtwork.Mark.NEXT, ink, 16),
+                new LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)));
         row.setContentDescription(title);
         row.setFocusable(true);
         row.setOnClickListener(v -> action.run());
@@ -443,6 +482,7 @@ public final class MainActivity extends ComponentActivity {
             next.setEnabled(!loadingFile && mode.supports(candidate) &&
                     (mode != Channel.FLASH || getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_FLASH)));
             next.setAlpha(next.isEnabled() ? 1f : .42f);
+            next.setBackground(ui.ripple(ui.card(mode.color, 0, 14), 14));
             next.setText(mode == Channel.QR ? "Продолжить по QR" : mode == Channel.SOUND ? "Продолжить со звуком" : "Продолжить со вспышками");
         };
         choices.setTag(update);
@@ -477,13 +517,13 @@ public final class MainActivity extends ComponentActivity {
 
     private LinearLayout method(Channel channel, boolean enabled, boolean selected, String hint, Runnable select) {
         LinearLayout row = ui.row();
-        int fill = selected ? 0xff2a3433 : PANEL;
-        row.setBackground(ui.card(fill, selected ? channel.color : LINE, 14));
+        int tint = channel.color;
+        GradientDrawable shape = selected ? ui.surface(SignalArtwork.tint(tint, 40),
+                SignalArtwork.tint(tint, 15), SignalArtwork.tint(tint, 132), 14) : ui.card(PANEL, LINE, 14);
+        row.setBackground(enabled ? ui.ripple(shape, 14) : shape);
         ui.inset(row, 11, 10);
         row.setMinimumHeight(ui.dp(62));
-        TextView glyph = ui.text(channel.icon, 18, channel.color, true);
-        glyph.setGravity(Gravity.CENTER);
-        glyph.setBackground(ui.card(0xff2c3b3d, 0, 9));
+        View glyph = insetIcon(SignalArtwork.mark(channel), tint, SignalArtwork.tint(tint, selected ? 45 : 23), 18);
         row.addView(glyph, new LinearLayout.LayoutParams(ui.dp(34), ui.dp(34)));
         LinearLayout label = ui.col();
         ui.add(label, ui.text(channel.label, 14, INK, true), 0);
@@ -491,7 +531,15 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout.LayoutParams pos = new LinearLayout.LayoutParams(0, -2, 1);
         pos.leftMargin = ui.dp(9);
         row.addView(label, pos);
-        row.addView(ui.text(selected ? "✓" : enabled ? "›" : "—", 17, enabled ? channel.color : MUTED, true));
+        if (selected || !enabled) {
+            TextView state = ui.text(selected ? "Выбран" : "Недоступен", 10, selected ? tint : MUTED, true);
+            state.setBackground(ui.card(selected ? SignalArtwork.tint(tint, 25) : 0xff253239, 0, 6));
+            ui.inset(state, 6, 4);
+            row.addView(state);
+        } else {
+            row.addView(new SignalArtwork.Icon(this, SignalArtwork.Mark.NEXT, tint, 14),
+                    new LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)));
+        }
         if (enabled) {
             row.setFocusable(true);
             row.setOnClickListener(v -> select.run());
@@ -517,15 +565,31 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private LinearLayout payloadCard(Protocol.Payload payload) {
-        String label = payload.kind == Protocol.Kind.FILE ? "ФАЙЛ · " + Measures.size(payload.bytes.length) :
-                payload.kind == Protocol.Kind.CODE ? "КОД · 1 Б" : "СООБЩЕНИЕ · " + Measures.size(payload.bytes.length);
-        LinearLayout card = ui.tile(PANEL, LINE, 15);
-        ui.add(card, ui.label(label, MUTED), 0);
-        TextView name = ui.text(payload.preview(), payload.kind == Protocol.Kind.CODE ? 29 : 16, INK, true);
-        name.setMaxLines(6);
+        boolean code = payload.kind == Protocol.Kind.CODE;
+        String type = switch (payload.kind) {
+            case FILE -> "Файл";
+            case TEXT -> "Текст UTF-8";
+            case CODE -> "Шестнадцатеричный код";
+        };
+        int tint = code ? mode.color : GOLD;
+        LinearLayout card = ui.row();
+        card.setBackground(ui.surface(0xff1f2e33, PANEL, LINE, 15));
+        ui.inset(card, 12, 11);
+        card.addView(insetIcon(code ? SignalArtwork.mark(mode) : SignalArtwork.Mark.FILE,
+                tint, SignalArtwork.tint(tint, 34), 23), new LinearLayout.LayoutParams(ui.dp(43), ui.dp(43)));
+        LinearLayout copy = ui.col();
+        TextView name = ui.text(payload.preview(), code ? 29 : 16, code ? tint : INK, true);
+        name.setMaxLines(payload.kind == Protocol.Kind.TEXT ? 5 : 2);
         name.setEllipsize(TextUtils.TruncateAt.END);
-        if (payload.kind == Protocol.Kind.CODE) name.setTypeface(Typeface.MONOSPACE);
-        ui.add(card, name, 6);
+        if (code) {
+            name.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            name.setLetterSpacing(.12f);
+        }
+        ui.add(copy, name, 0);
+        ui.add(copy, ui.text(Measures.size(payload.bytes.length) + " · " + type, 12, MUTED, false), 4);
+        LinearLayout.LayoutParams position = new LinearLayout.LayoutParams(0, -2, 1);
+        position.leftMargin = ui.dp(11);
+        card.addView(copy, position);
         return card;
     }
 
@@ -580,39 +644,67 @@ public final class MainActivity extends ComponentActivity {
         switch (mode) {
             case QR -> {
                 heading("Покажите QR-коды", "Наведите камеру второго телефона на этот экран.");
-                LinearLayout signal = ui.tile(0xff242921, 0xff635341, 20);
-                signal.setGravity(Gravity.CENTER_HORIZONTAL);
+                FrameLayout signal = new FrameLayout(this);
+                signal.setBackground(ui.surface(0xff282820, 0xff192325, 0xff695640, 22));
+                signal.setClipToOutline(true);
+                signal.addView(new SignalArtwork.Rings(this, GOLD, false), new FrameLayout.LayoutParams(-1, -1));
+                LinearLayout content = ui.col();
+                content.setGravity(Gravity.CENTER_HORIZONTAL);
+                ui.inset(content, 12, 15);
                 qrImage = new ImageView(this);
                 qrImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 qrImage.setContentDescription("QR-код передачи");
-                ui.addFixed(signal, qrImage, 222, 0);
+                qrImage.setBackground(ui.card(Color.WHITE, 0, 10));
+                qrImage.setClipToOutline(true);
+                qrImage.setPadding(ui.dp(3), ui.dp(3), ui.dp(3), ui.dp(3));
+                content.addView(qrImage, new LinearLayout.LayoutParams(ui.dp(195), ui.dp(195)));
                 stageStatus = ui.label("Готовим кадры…", GOLD);
-                ui.add(signal, stageStatus, 10);
-                ui.add(body, signal, 13);
+                stageStatus.setGravity(Gravity.CENTER);
+                ui.add(content, stageStatus, 12);
+                signal.addView(content, new FrameLayout.LayoutParams(-1, -2));
+                ui.addFixed(body, signal, 255, 13);
             }
             case SOUND -> {
                 heading("Звучит сигнал", "Приёмник слушает тоны на втором телефоне.");
                 audioPanel(false);
-                timer = ui.text("0,00 с", 26, INK, true);
-                ui.add(body, timer, 12);
             }
             case FLASH -> {
                 heading("Идут вспышки", "Держите фонарик в поле зрения камеры.");
                 LinearLayout optical = ui.tile(OPTICAL_PANEL, 0xff476776, 18);
+                optical.setBackground(ui.surface(0xff234252, OPTICAL_PANEL, 0xff436372, 18));
                 stageStatus = ui.label("Готовим фонарик…", mode.color);
                 ui.add(optical, stageStatus, 0);
+                FrameLayout optic = new FrameLayout(this);
+                optic.setBackground(ui.card(0xff1b323e, 0, 14));
+                FrameLayout lens = new FrameLayout(this);
+                lens.setBackground(ui.card(0xff1b323e, 0xff4c7a88, 80));
+                lens.setClipToOutline(true);
                 ImageView art = new ImageView(this);
                 art.setImageResource(R.drawable.lens);
                 art.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                ui.addFixed(optical, art, 106, 9);
-                opticalBar = new Design.Meter(this, mode.color, false);
-                opticalBar.segments(0, 8);
-                ui.addFixed(optical, opticalBar, 11, 12);
+                art.setAlpha(.73f);
+                art.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                lens.addView(art, new FrameLayout.LayoutParams(-1, -1));
+                optic.addView(lens, new FrameLayout.LayoutParams(ui.dp(120), ui.dp(120), Gravity.CENTER));
+                optic.addView(new SignalArtwork.Rings(this, mode.color, false), new FrameLayout.LayoutParams(-1, -1));
+                ui.addFixed(optical, optic, 159, 10);
+                opticalBits = new SignalArtwork.Bits(this, false);
+                ui.addFixed(optical, opticalBits, 21, 5);
                 ui.add(body, optical, 13);
             }
         }
         ui.add(body, payloadCard(outgoing), 12);
-        ui.add(body, ui.text("Подтверждение результата появится у получателя.", 12, MUTED, false), 10);
+        if (mode == Channel.SOUND) {
+            LinearLayout playback = ui.tile(PANEL, LINE, 15);
+            LinearLayout elapsed = ui.row();
+            elapsed.addView(ui.text("С начала воспроизведения", 12, MUTED, false), new LinearLayout.LayoutParams(0, -2, 1));
+            timer = ui.text("0,00 с", 14, mode.color, true);
+            elapsed.addView(timer);
+            ui.add(playback, elapsed, 0);
+            ui.add(body, playback, 10);
+        } else {
+            ui.add(body, ui.text("Подтверждение результата появится у получателя.", 12, MUTED, false), 10);
+        }
         footer(mode == Channel.QR ? "Завершить показ" : mode == Channel.SOUND ? "Остановить звук" : "Остановить вспышки",
                 mode == Channel.QR ? PANEL : mode.color, this::transmitDone, null, null);
         startSession();
@@ -674,7 +766,8 @@ public final class MainActivity extends ComponentActivity {
         if (mode != Channel.SOUND) {
             boolean flash = mode == Channel.FLASH;
             FrameLayout view = new FrameLayout(this);
-            view.setBackground(ui.card(OPTICAL_PANEL, LINE, 19));
+            view.setBackground(ui.surface(flash ? 0xff294551 : 0xff243733, NIGHT,
+                    flash ? 0xff436372 : 0xff465b52, 19));
             view.setClipToOutline(true);
             camera = new PreviewView(this);
             camera.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
@@ -682,20 +775,19 @@ public final class MainActivity extends ComponentActivity {
             camera.setContentDescription(flash ? "Камера для считывания вспышек" : "Камера для считывания QR-кода");
             view.addView(camera, new FrameLayout.LayoutParams(-1, -1));
             view.addView(new Design.Reticle(this, flash), new FrameLayout.LayoutParams(-1, -1));
-            ui.addFixed(body, view, flash ? 197 : 232, 13);
             if (flash) {
                 LinearLayout info = ui.tile(OPTICAL_PANEL, 0xff476776, 16);
+                info.setBackground(ui.surface(0xff233b47, OPTICAL_PANEL, 0xff476776, 18));
                 opticalStatus = ui.text("Ждём пробный импульс", 14, mode.color, true);
-                opticalBar = new Design.Meter(this, mode.color, false);
-                opticalBar.segments(0, 8);
-                bitLabel = ui.text("·   ·   ·   ·   ·   ·   ·   ·", 15, mode.color, true);
-                bitLabel.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                opticalBits = new SignalArtwork.Bits(this, true);
                 ui.add(info, opticalStatus, 0);
-                ui.addFixed(info, opticalBar, 10, 9);
-                ui.add(info, bitLabel, 8);
-                ui.add(body, info, 11);
+                ui.addFixed(info, view, 198, 10);
+                ui.addFixed(info, opticalBits, 38, 10);
+                ui.add(body, info, 13);
+            } else {
+                ui.addFixed(body, view, 236, 13);
+                progressCard("Собираем файл");
             }
-            if (!flash) progressCard("Собираем файл");
         }
         footer("Отменить приём", PANEL, () -> {
             recordFailure("Приём отменён");
@@ -726,10 +818,13 @@ public final class MainActivity extends ComponentActivity {
 
     private void audioPanel(boolean receive) {
         LinearLayout audio = ui.tile(AUDIO_PANEL, 0xff514764, 18);
+        audio.setBackground(ui.surface(0xff2a2940, 0xff1b202c, 0xff514764, 18));
         stageStatus = ui.label(receive ? "Включаем микрофон…" : "Готовим сигнал…", Channel.SOUND.color);
         ui.add(audio, stageStatus, 0);
         wave = new Design.Meter(this, Channel.SOUND.color, true);
-        ui.addFixed(audio, wave, receive ? 99 : 115, 9);
+        wave.setBackground(ui.card(0xff1c202d, 0, 10));
+        wave.setClipToOutline(true);
+        ui.addFixed(audio, wave, receive ? 105 : 127, 10);
         if (receive) {
             micStatus = ui.text("Вход микрофона", 11, MUTED, false);
             micBar = new Design.Meter(this, Channel.SOUND.color, false);
@@ -741,6 +836,8 @@ public final class MainActivity extends ComponentActivity {
             ui.add(audio, dataStatus, 8);
             ui.add(audio, noiseStatus, 8);
             ui.addFixed(audio, noiseBar, 7, 4);
+        } else {
+            ui.add(audio, ui.text("Сигнал на выходе динамика", 11, MUTED, false), 7);
         }
         ui.add(body, audio, 13);
     }
@@ -755,7 +852,9 @@ public final class MainActivity extends ComponentActivity {
                 if (progressText != null) progressText.setText(total > 0 ? label + " · " + current + " из " + total : label);
                 if (opticalStatus != null && total == 0) opticalStatus.setText(label);
                 if (packetBar != null) packetBar.segments(current, total == 0 ? 12 : total);
-                if (opticalBar != null && page == Page.TRANSMIT) opticalBar.segments(current, 8);
+                if (opticalBits != null && page == Page.TRANSMIT) {
+                    opticalBits.update(current, (outgoing.bytes[0] & 0xff) >>> (8 - current));
+                }
                 if (dataStatus != null && current > 0) dataStatus.setText("Тоны передачи · блок распознан");
                 if (page == Page.LISTEN && current > 0) firstHaptic();
             }
@@ -772,15 +871,7 @@ public final class MainActivity extends ComponentActivity {
                         count == 8 ? "Проверяем контрольную сумму" :
                                 count > 0 ? "Распознано " + count + " из 8 бит" : pulse ? "Источник обнаружен" :
                                 contrast > 180 ? "Яркий фон · измените угол" : "Ждём пробный импульс");
-                if (opticalBar != null) opticalBar.segments(count, 8);
-                if (bitLabel != null) {
-                    StringBuilder bits = new StringBuilder();
-                    for (int i = 0; i < 8; i++) {
-                        if (i > 0) bits.append("   ");
-                        bits.append(i < count ? Long.toString((prefix >>> (count - 1 - i)) & 1) : "·");
-                    }
-                    bitLabel.setText(bits);
-                }
+                if (opticalBits != null) opticalBits.update(count, prefix);
                 if (pulse) firstHaptic();
             }
             @Override public void received(Protocol.Payload payload, long millis) { accept(payload, millis); }
@@ -844,23 +935,26 @@ public final class MainActivity extends ComponentActivity {
         boolean isFile = payload.kind == Protocol.Kind.FILE;
         LinearLayout confirmation = ui.col();
         confirmation.setGravity(Gravity.CENTER_HORIZONTAL);
-        TextView seal = ui.text("✓", 36, MINT, true);
-        seal.setGravity(Gravity.CENTER);
-        seal.setBackground(ui.card(GOOD_PANEL, 0xff527763, 80));
-        LinearLayout.LayoutParams sealSize = new LinearLayout.LayoutParams(ui.dp(83), ui.dp(83));
-        sealSize.topMargin = ui.dp(12);
+        FrameLayout seal = new FrameLayout(this);
+        seal.addView(new SignalArtwork.Rings(this, MINT, true), new FrameLayout.LayoutParams(-1, -1));
+        seal.addView(new SignalArtwork.Icon(this, SignalArtwork.Mark.CHECK, MINT, 35),
+                new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout.LayoutParams sealSize = new LinearLayout.LayoutParams(ui.dp(103), ui.dp(103));
+        sealSize.topMargin = ui.dp(8);
         confirmation.addView(seal, sealSize);
         TextView title = ui.text(isFile ? savedUri != null ? "Файл сохранён" : "Файл принят" :
                 payload.kind == Protocol.Kind.CODE ? "Код принят" : "Сообщение принято", 29, INK, true);
         title.setGravity(Gravity.CENTER);
-        ui.add(confirmation, title, 14);
+        title.setLetterSpacing(-.034f);
+        ViewCompat.setAccessibilityHeading(title, true);
+        ui.add(confirmation, title, 8);
         TextView subtitle = ui.text(Measures.size(payload.bytes.length) + " · " + Measures.time(receiveMs) +
                 " · " + Measures.rate(payload.bytes.length, receiveMs), 13, MUTED, false);
         subtitle.setGravity(Gravity.CENTER);
         ui.add(confirmation, subtitle, 6);
         ui.add(body, confirmation, 0);
         ui.add(body, payloadCard(payload), 17);
-        ui.add(body, info("✓ Целостность подтверждена", mode == Channel.FLASH ? "CRC-8 совпал" :
+        ui.add(body, info("Целостность подтверждена", mode == Channel.FLASH ? "CRC-8 совпал" :
                 "SHA-256 совпал · " + Protocol.hashLabel(payload), MINT, GOOD_PANEL, 0xff39534a), 11);
         if (!errorMessage.isEmpty()) ui.add(body, info("Сохранение и журнал", errorMessage, ERROR, BAD_PANEL, BAD_LINE), 10);
         if (isFile) {
@@ -928,9 +1022,16 @@ public final class MainActivity extends ComponentActivity {
         errorReceiving = receiving;
         errorMessage = message;
         screen(Page.ERROR, receiving ? "Приём" : "Отправка", mode);
-        ui.add(body, info(receiving ? "Не удалось принять данные" : "Не удалось передать данные",
-                message, ERROR, BAD_PANEL, BAD_LINE), 4);
         boolean permission = message.startsWith("Нет доступа");
+        LinearLayout issue = ui.tile(BAD_PANEL, BAD_LINE, 19);
+        issue.setBackground(ui.surface(0xff422d2b, BAD_PANEL, BAD_LINE, 19));
+        issue.addView(insetIcon(SignalArtwork.Mark.ERROR, ERROR, 0xff573b34, 23),
+                new LinearLayout.LayoutParams(ui.dp(37), ui.dp(37)));
+        TextView title = ui.text(receiving ? "Не удалось принять данные" : "Не удалось передать данные", 23, INK, true);
+        ViewCompat.setAccessibilityHeading(title, true);
+        ui.add(issue, title, 10);
+        ui.add(issue, ui.text(message, 13, MUTED, false), 8);
+        ui.add(body, issue, 4);
         footer(permission ? "Открыть настройки" : "Повторить", mode.color,
                 permission ? () -> startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                         Uri.fromParts("package", getPackageName(), null))) : receiving ? this::beginListening : this::prepare,
@@ -972,9 +1073,13 @@ public final class MainActivity extends ComponentActivity {
             if (historyFilter != null && row.channel() != historyFilter) continue;
             shown = true;
             String when = samples ? "Учебный пример" : new SimpleDateFormat("dd.MM HH:mm", RU).format(row.date());
-            LinearLayout tile = info(row.channel().icon + "  " + row.name(),
-                    row.channel().label + " · " + when + " · " + (row.success() ? Measures.time(row.duration()) : "Сбой/отмена"),
-                    row.success() ? row.channel().color : ERROR, PANEL, LINE);
+            LinearLayout tile = channelRow(row.channel(), row.name(),
+                    row.channel().label + (row.bytes() > 0 ? " · " + Measures.size(row.bytes()) : "") +
+                            (samples ? "" : " · " + when),
+                    row.success() ? Measures.time(row.duration()) : "Сбой", row.success() ? MINT : ERROR);
+            tile.setBackground(ui.ripple(ui.card(PANEL, LINE, 14), 14));
+            tile.setContentDescription(row.name() + ". " + row.channel().label + ". " + when +
+                    (row.success() ? ". " + Measures.time(row.duration()) : ". Сбой или отмена."));
             tile.setFocusable(true);
             tile.setOnClickListener(view -> new android.app.AlertDialog.Builder(this).setTitle(row.name())
                     .setMessage(row.channel().label + " · " + (row.bytes() > 0 ? Measures.size(row.bytes()) + " · " : "") +
@@ -992,6 +1097,7 @@ public final class MainActivity extends ComponentActivity {
                 success + " из " + rows.size() + " попыток", MINT, GOOD_PANEL, 0xff39534a), 12);
         LinearLayout compare = ui.tile(PANEL, LINE, 14);
         ui.add(compare, ui.text("Один и тот же байт A5", 14, INK, true), 0);
+        ui.add(compare, comparisonRow("Канал", "Время", "бит/с", true), 9);
         for (Channel channel : Channel.values()) {
             List<Long> times = new ArrayList<>();
             long bytes = 0;
@@ -1002,25 +1108,62 @@ public final class MainActivity extends ComponentActivity {
                 bytes += row.bytes();
                 duration += row.duration();
             }
-            if (times.isEmpty()) ui.add(body, info(channel.icon + "  " + channel.label, "Замеров приёма пока нет",
-                    channel.color, PANEL, LINE), 8);
+            if (times.isEmpty()) ui.add(body, channelRow(channel, channel.label, "Замеров приёма пока нет",
+                    "—", MUTED), 8);
             else {
                 long median = Math.round(Measures.median(times.stream().mapToLong(v -> v).toArray()));
                 // Use the ratio of totals, rather than averaging throughput from unequal files.
                 String rate = Measures.rate(bytes, duration);
-                ui.add(body, info(channel.icon + "  " + channel.label + "   " + rate,
-                        times.size() + " усп. · медиана " + Measures.time(median), channel.color, PANEL, LINE), 8);
+                ui.add(body, channelRow(channel, channel.label, times.size() + " усп. · медиана " + Measures.time(median),
+                        rate, channel.color), 8);
             }
             long[] paired = rows.stream().filter(r -> r.channel() == channel && r.success() && r.name().equals("Код A5"))
                     .mapToLong(Journal.Attempt::duration).toArray();
             long pairMedian = Math.round(Measures.median(paired));
-            String pairValue = paired.length == 0 ? "нет замера" : Measures.time(pairMedian) +
-                    "  ·  " + String.format(RU, "%.2f бит/с", 8000.0 / pairMedian);
-            ui.add(compare, ui.text(channel.label + "  ·  " + pairValue, 12, MUTED, false), 6);
+            View divider = new View(this);
+            divider.setBackgroundColor(LINE);
+            ui.addFixed(compare, divider, 1, 6);
+            ui.add(compare, comparisonRow(channel.label, paired.length == 0 ? "—" : Measures.time(pairMedian),
+                    paired.length == 0 ? "—" : String.format(RU, "%.2f", 8000.0 / pairMedian), false), 6);
         }
         ui.add(body, compare, 10);
         ui.add(body, ui.text("Скорость канала — сумма полезных данных ÷ суммарное время успешных приёмов. " +
                 "Успех — проверено содержимое. Тайм-ауты и отмены входят в общее число попыток.", 12, MUTED, false), 10);
+    }
+
+    private LinearLayout channelRow(Channel channel, String title, String detail, String value, int tone) {
+        LinearLayout row = ui.row();
+        row.setBackground(ui.card(PANEL, LINE, 14));
+        ui.inset(row, 10, 9);
+        row.addView(insetIcon(SignalArtwork.mark(channel), channel.color, SignalArtwork.tint(channel.color, 26), 17),
+                new LinearLayout.LayoutParams(ui.dp(34), ui.dp(34)));
+        LinearLayout copy = ui.col();
+        TextView name = ui.text(title, 14, INK, true);
+        name.setMaxLines(2);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        ui.add(copy, name, 0);
+        ui.add(copy, ui.text(detail, 11, MUTED, false), 4);
+        LinearLayout.LayoutParams position = new LinearLayout.LayoutParams(0, -2, 1);
+        position.setMargins(ui.dp(9), 0, ui.dp(6), 0);
+        row.addView(copy, position);
+        TextView tag = ui.text(value, 11, tone, true);
+        tag.setBackground(ui.card(SignalArtwork.tint(tone, 25), 0, 7));
+        ui.inset(tag, 6, 4);
+        row.addView(tag);
+        return row;
+    }
+
+    private LinearLayout comparisonRow(String label, String time, String rate, boolean header) {
+        LinearLayout row = ui.row();
+        int tone = header ? MUTED : INK;
+        row.addView(ui.text(label, 12, tone, header), new LinearLayout.LayoutParams(0, -2, 2));
+        TextView timeCell = ui.text(time, 12, tone, header);
+        timeCell.setGravity(Gravity.END);
+        row.addView(timeCell, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView rateCell = ui.text(rate, 12, tone, header);
+        rateCell.setGravity(Gravity.END);
+        row.addView(rateCell, new LinearLayout.LayoutParams(0, -2, 1));
+        return row;
     }
 
     private static List<Journal.Attempt> example() {

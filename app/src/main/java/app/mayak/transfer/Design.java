@@ -16,9 +16,9 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 final class Design {
-    static final int NIGHT = 0xff11191d;
-    static final int PANEL = 0xff19262b;
-    static final int LINE = 0xff354448;
+    static final int NIGHT = 0xff101a1d;
+    static final int PANEL = 0xff19272c;
+    static final int LINE = 0xff314248;
     static final int INK = 0xfff1f2eb;
     static final int MUTED = 0xffa9babc;
     static final int GOLD = 0xffffc685;
@@ -37,6 +37,17 @@ final class Design {
         d.setCornerRadius(dp(radius));
         if (stroke != 0) d.setStroke(dp(1), stroke);
         return d;
+    }
+
+    GradientDrawable surface(int top, int bottom, int stroke, int radius) {
+        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{top, bottom});
+        d.setCornerRadius(dp(radius));
+        d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    RippleDrawable ripple(GradientDrawable shape, int radius) {
+        return new RippleDrawable(ColorStateList.valueOf(0x21ffffff), shape, card(Color.WHITE, 0, radius));
     }
 
     LinearLayout col() {
@@ -151,14 +162,19 @@ final class Design {
                 }
                 return;
             }
-            paint.setColor(0x224fb09a);
-            for (int i = 1; i < 5; i++) canvas.drawLine(0, h * i / 5, w, h * i / 5, paint);
+            paint.setColor(SignalArtwork.tint(color, 22));
+            for (int i = 1; i < 6; i++) canvas.drawLine(0, h * i / 6, w, h * i / 6, paint);
+            for (int i = 1; i < 12; i++) canvas.drawLine(w * i / 12, 0, w * i / 12, h, paint);
+            paint.setColor(SignalArtwork.tint(color, 66));
+            canvas.drawLine(0, h / 2, w, h / 2, paint);
             float step = w / values.length;
+            paint.setAlpha(255);
             paint.setShader(waveGradient);
             for (int i = 0; i < values.length; i++) {
                 float amplitude = Math.max(.025f, Math.min(.95f, values[i]));
                 float scale = amplitude * h / 2;
-                canvas.drawRoundRect(i * step + 1, h / 2 - scale, (i + 1) * step - 1, h / 2 + scale,
+                float inset = step * .19f;
+                canvas.drawRoundRect(i * step + inset, h / 2 - scale, (i + 1) * step - inset, h / 2 + scale,
                         step / 3, step / 3, paint);
             }
             paint.setShader(null);
@@ -185,6 +201,9 @@ final class Design {
             stroke.setColor(torch ? Channel.FLASH.color : MINT);
             if (torch) {
                 c.drawRoundRect(l, t, r, b, 12, 12, stroke);
+                stroke.setColor(SignalArtwork.tint(Channel.FLASH.color, 96));
+                c.drawCircle(midX, midY, size * .29f, stroke);
+                stroke.setColor(Channel.FLASH.color);
                 c.drawLine(midX - 9, midY, midX + 9, midY, stroke);
                 c.drawLine(midX, midY - 9, midX, midY + 9, stroke);
                 return;
