@@ -4,15 +4,15 @@ plugins {
 
 android {
     namespace 'app.mayak.transfer'
-    compileSdk 35
+    compileSdk 36
     ndkVersion '28.2.13676358'
 
     defaultConfig {
         applicationId 'app.mayak.transfer'
         minSdk 26
-        targetSdk 35
-        versionCode 2
-        versionName '1.0.1'
+        targetSdk 36
+        versionCode 3
+        versionName '1.0.2'
         ndk { abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64' }
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }

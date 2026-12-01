@@ -9,6 +9,7 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.BitSet;
 import java.util.List;
 import java.util.zip.CRC32;
 
@@ -21,6 +22,12 @@ final class Protocol {
     private static final int FRAME_HEADER = 16;
     private static final int MAX_FRAMES = 160;
     private static final int FRAME_MAGIC = 0x4d594631; // MYF1
+    private static final int HYBRID_MAGIC = 0x4d594632; // MYF2
+    private static final int RECOVERY_MAGIC = 0x4d595231; // MYR1
+    private static final int QR_UNITS = 3;
+    // Each recovery stripe XORs the same block position across up to four QR frames.
+    private static final int RECOVERY_GROUP = 4 * QR_UNITS;
+    private static final int RECOVERY_TAIL = Short.BYTES;
     private static final int DATA_MAGIC = 0x4d594431;  // MYD1
     private static final int HASH = 32;
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -117,11 +124,7 @@ final class Protocol {
         List<byte[]> frames = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             int length = Math.min(chunkSize, message.length - i * chunkSize);
-            ByteBuffer frame = ByteBuffer.allocate(FRAME_HEADER + length + 4);
-            frame.putInt(FRAME_MAGIC).putLong(session).putShort((short) i).putShort((short) count);
-            frame.put(message, i * chunkSize, length);
-            frame.putInt(crc(frame.array(), frame.position()));
-            frames.add(frame.array());
+            frames.add(frame(FRAME_MAGIC, session, i, count, message, i * chunkSize, length));
         }
         return frames;
     }
@@ -131,9 +134,40 @@ final class Protocol {
     }
 
     static byte[] readQr(String text) {
-        if (text == null || !text.startsWith("MY1:") || text.length() > 700) return null;
+        return readQr(text, "MY1:");
+    }
+
+    static String hybridQrText(byte[] frame) {
+        return "MY2:" + Base64.getUrlEncoder().withoutPadding().encodeToString(frame);
+    }
+
+    static byte[] readHybridQr(String text) {
+        return readQr(text, "MY2:");
+    }
+
+    private static byte[] readQr(String text, String prefix) {
+        if (text == null || !text.startsWith(prefix) || text.length() > 700) return null;
         try { return Base64.getUrlDecoder().decode(text.substring(4)); }
         catch (IllegalArgumentException malformed) { return null; }
+    }
+
+    private static byte[] frame(int magic, long session, int index, int count, byte[] message, int offset, int length) {
+        ByteBuffer frame = ByteBuffer.allocate(FRAME_HEADER + length + 4);
+        frame.putInt(magic).putLong(session).putShort((short) index).putShort((short) count);
+        frame.put(message, offset, length);
+        frame.putInt(crc(frame.array(), frame.position()));
+        return frame.array();
+    }
+
+    private static int units(int length) { return (length + AUDIO_CHUNK - 1) / AUDIO_CHUNK; }
+
+    private static int recoveryCount(int count) {
+        if (count <= QR_UNITS) return 0;
+        return (count - 1) / RECOVERY_GROUP * QR_UNITS + Math.min(QR_UNITS, (count - 1) % RECOVERY_GROUP + 1);
+    }
+
+    private static int recoveryStart(int ordinal) {
+        return ordinal / QR_UNITS * RECOVERY_GROUP + ordinal % QR_UNITS;
     }
 
     private static int crc(byte[] data, int length) {
@@ -182,6 +216,189 @@ final class Protocol {
             Payload payload = unpack(collected.toByteArray());
             if (payload.bytes.length > payloadLimit) throw invalidData();
             return payload;
+        }
+    }
+
+    static final class HybridFrames {
+        private final byte[] message;
+        private final long session = RANDOM.nextLong();
+        final int count;
+
+        HybridFrames(Payload payload) {
+            message = pack(payload);
+            count = units(message.length);
+        }
+
+        List<byte[]> qr() {
+            List<byte[]> frames = new ArrayList<>((count + QR_UNITS - 1) / QR_UNITS);
+            for (int i = 0; i < count; i += QR_UNITS) frames.add(packet(i, QR_UNITS));
+            return frames;
+        }
+
+        byte[] sound(int index) { return packet(index, 1); }
+
+        int recoveryCount() { return Protocol.recoveryCount(count); }
+
+        byte[] recovery(int ordinal) {
+            if (ordinal < 0 || ordinal >= recoveryCount()) throw new IndexOutOfBoundsException("Recovery stripe");
+            int start = recoveryStart(ordinal);
+            int stop = Math.min(count, (ordinal / QR_UNITS + 1) * RECOVERY_GROUP);
+            byte[] parity = new byte[RECOVERY_TAIL + AUDIO_CHUNK];
+            int tailSize = message.length - (count - 1) * AUDIO_CHUNK;
+            ByteBuffer.wrap(parity).putShort((short) tailSize);
+            for (int unit = start; unit < stop; unit += QR_UNITS) {
+                int offset = unit * AUDIO_CHUNK;
+                int length = Math.min(AUDIO_CHUNK, message.length - offset);
+                for (int i = 0; i < length; i++) parity[RECOVERY_TAIL + i] ^= message[offset + i];
+            }
+            return frame(RECOVERY_MAGIC, session, start, count, parity, 0, parity.length);
+        }
+
+        private byte[] packet(int index, int span) {
+            int offset = index * AUDIO_CHUNK;
+            int length = Math.min(span * AUDIO_CHUNK, message.length - offset);
+            return frame(HYBRID_MAGIC, session, index, count, message, offset, length);
+        }
+    }
+
+    enum Carrier { QR, SOUND }
+
+    record HybridUpdate(int qr, int sound, int total, Payload payload, int recovered) {}
+
+    static final class HybridAssembly {
+        private static final int MAX_UNITS = units(MAX_FILE + 11 + NAME_LIMIT + HASH);
+        private final BitSet present = new BitSet();
+        private byte[] message;
+        private byte[][] recovery;
+        private long session;
+        private int total, qr, sound, finalLength, recoveryReceived;
+        private boolean delivered;
+
+        synchronized HybridUpdate accept(byte[] packet, Carrier carrier) {
+            int capacity = carrier == Carrier.QR ? QR_UNITS : 1;
+            int maxLength = FRAME_HEADER + capacity * AUDIO_CHUNK + 4;
+            if (carrier == Carrier.SOUND) maxLength += RECOVERY_TAIL;
+            if (delivered || packet == null || packet.length <= FRAME_HEADER + 4
+                    || packet.length > maxLength) return null;
+            int end = packet.length - 4;
+            ByteBuffer header = ByteBuffer.wrap(packet);
+            if (header.getInt(end) != crc(packet, end)) return null;
+            int magic = header.getInt();
+            if (magic != HYBRID_MAGIC && magic != RECOVERY_MAGIC) return null;
+            long candidate = header.getLong();
+            int index = Short.toUnsignedInt(header.getShort());
+            int count = Short.toUnsignedInt(header.getShort());
+            if (count < 1 || count > MAX_UNITS || index >= count) return null;
+            if (message != null && (candidate != session || count != total)) return null;
+            int length = end - FRAME_HEADER;
+            if (magic == RECOVERY_MAGIC) {
+                if (carrier != Carrier.SOUND || count <= QR_UNITS || index % RECOVERY_GROUP >= QR_UNITS
+                        || length != AUDIO_CHUNK + RECOVERY_TAIL) return null;
+                int tailSize = Short.toUnsignedInt(header.getShort());
+                if (tailSize < 1 || tailSize > AUDIO_CHUNK) return null;
+                if (!canFit(count, tailSize)) return null;
+                initialize(candidate, count);
+                int ordinal = index / RECOVERY_GROUP * QR_UNITS + index % RECOVERY_GROUP;
+                byte[] stripe = Arrays.copyOfRange(packet, FRAME_HEADER, end);
+                if (Arrays.equals(recovery[ordinal], stripe)) return null;
+                if (recovery[ordinal] == null) recoveryReceived++;
+                recovery[ordinal] = stripe;
+                return tryRecovery();
+            }
+
+            if (index % capacity != 0) return null;
+            int span = Math.min(capacity, count - index);
+            if (units(length) != span || (index + span < count && length != span * AUDIO_CHUNK)) return null;
+            int offset = index * AUDIO_CHUNK;
+            int tail = offset + length;
+            if (index + span == count && !canFit(count, tail - (count - 1) * AUDIO_CHUNK)) return null;
+            initialize(candidate, count);
+            if (index + span == total && finalLength != 0 && tail != finalLength) return null;
+            // Check the overlap before accepting any new block from this packet.
+            for (int i = present.nextSetBit(index); i >= 0 && i < index + span; i = present.nextSetBit(i + 1)) {
+                int start = i * AUDIO_CHUNK;
+                int stop = Math.min(start + AUDIO_CHUNK, tail);
+                for (int j = start; j < stop; j++) {
+                    if (message[j] != packet[FRAME_HEADER + j - offset]) return null;
+                }
+            }
+            int added = 0;
+            for (int i = present.nextClearBit(index); i < index + span; i = present.nextClearBit(i + 1)) {
+                int start = i * AUDIO_CHUNK;
+                System.arraycopy(packet, FRAME_HEADER + start - offset, message, start, Math.min(AUDIO_CHUNK, tail - start));
+                present.set(i);
+                added++;
+            }
+            if (added == 0) return null;
+            if (index + span == total) finalLength = tail;
+            if (carrier == Carrier.QR) qr += added;
+            else sound += added;
+            if (qr + sound == total) {
+                Payload payload = unpack(Arrays.copyOf(message, finalLength));
+                delivered = true;
+                return new HybridUpdate(qr, sound, total, payload, 0);
+            }
+            HybridUpdate repaired = tryRecovery();
+            return repaired != null ? repaired : new HybridUpdate(qr, sound, total, null, 0);
+        }
+
+        private static boolean canFit(int count, int tailSize) {
+            return (count - 1) * AUDIO_CHUNK + tailSize <= MAX_FILE + 11 + NAME_LIMIT + HASH;
+        }
+
+        private void initialize(long candidate, int count) {
+            if (message != null) return;
+            session = candidate;
+            total = count;
+            message = new byte[count * AUDIO_CHUNK];
+            recovery = new byte[recoveryCount(count)][];
+        }
+
+        private HybridUpdate tryRecovery() {
+            int missing = total - qr - sound;
+            if (missing > recoveryReceived) return null;
+            int repairable = 0;
+            for (int ordinal = 0; ordinal < recovery.length; ordinal++) {
+                if (recovery[ordinal] != null && singleMissing(ordinal) >= 0) repairable++;
+            }
+            if (repairable != missing) return null;
+
+            // Verify the repaired copy before counting or replacing any received block.
+            byte[] candidate = message.clone();
+            int length = finalLength;
+            for (int ordinal = 0; ordinal < recovery.length; ordinal++) {
+                byte[] stripe = recovery[ordinal];
+                if (stripe == null) continue;
+                int unit = singleMissing(ordinal);
+                if (unit < 0) continue;
+                int offset = unit * AUDIO_CHUNK;
+                System.arraycopy(stripe, RECOVERY_TAIL, candidate, offset, AUDIO_CHUNK);
+                int stop = Math.min(total, (ordinal / QR_UNITS + 1) * RECOVERY_GROUP);
+                for (int known = recoveryStart(ordinal); known < stop; known += QR_UNITS) {
+                    if (known == unit) continue;
+                    for (int i = 0; i < AUDIO_CHUNK; i++) candidate[offset + i] ^= message[known * AUDIO_CHUNK + i];
+                }
+                if (unit == total - 1) length = offset + Short.toUnsignedInt(ByteBuffer.wrap(stripe).getShort());
+            }
+            try {
+                Payload payload = unpack(Arrays.copyOf(candidate, length));
+                delivered = true;
+                return new HybridUpdate(qr, sound + missing, total, payload, missing);
+            } catch (IllegalArgumentException corruptedRecovery) {
+                // A later direct frame or replacement stripe may still complete this transfer.
+                return null;
+            }
+        }
+
+        private int singleMissing(int ordinal) {
+            int missing = -1;
+            int stop = Math.min(total, (ordinal / QR_UNITS + 1) * RECOVERY_GROUP);
+            for (int unit = recoveryStart(ordinal); unit < stop; unit += QR_UNITS) {
+                if (present.get(unit)) continue;
+                if (missing >= 0) return -1;
+                missing = unit;
+            }
+            return missing;
         }
     }
 

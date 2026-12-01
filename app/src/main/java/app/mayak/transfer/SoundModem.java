@@ -9,6 +9,7 @@ final class SoundModem {
     static native int create(boolean receive);
     static native void destroy(int handle);
     static native short[] encode(int handle, byte[] packet);
+    static native short[] encodeFastest(int handle, byte[] packet);
     static native byte[] decode(int handle, short[] samples, int count);
 
     private SoundModem() {}

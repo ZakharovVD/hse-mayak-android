@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="hybrid_lane_status">%1$s · %2$s</string>
+    <string name="hybrid_blocks">QR · %1$d    Звук · %2$d</string>
+    <string name="hybrid_waiting">Ждём первый блок</string>
+    <string name="hybrid_collecting">Собираем данные · %1$d из %2$d блоков</string>
+    <string name="hybrid_complete">Блоки приняты</string>
+    <string name="hybrid_details_label">Подробности каналов. %1$s</string>
+    <string name="hybrid_details_summary_open">%1$s    ▴</string>
+    <string name="hybrid_details_summary_closed">%1$s    ▾</string>
+    <string name="hybrid_qr_detail">Камера приняла · %1$d</string>
+    <string name="hybrid_sound_detail">Микрофон принял напрямую · %1$d</string>
+    <string name="details_open">Развёрнуто</string>
+    <string name="details_closed">Свёрнуто</string>
+    <plurals name="hybrid_recovered">
+        <item quantity="one">Восстановлено звуком · %d блок</item>
+        <item quantity="few">Восстановлено звуком · %d блока</item>
+        <item quantity="many">Восстановлено звуком · %d блоков</item>
+        <item quantity="other">Восстановлено звуком · %d блока</item>
+    </plurals>
+</resources>

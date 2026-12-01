@@ -1166,6 +1166,8 @@ bool GGWave::decode(const void * data, uint32_t nBytes) {
             for (int i = 0; i < nSamplesRecorded; ++i) {
                 m_rx.amplitude[offset + i] = m_rx.amplitudeResampled[i];
             }
+            // Include samples retained from a previous short read in this frame.
+            nSamplesRecorded += offset;
         }
 
         // we have enough bytes to do analysis

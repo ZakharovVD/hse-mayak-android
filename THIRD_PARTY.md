@@ -4,7 +4,7 @@
 |---|---|---|
 | CameraX 1.4.2 | Область просмотра и низколатентный анализ кадров Android | [Android Developers](https://developer.android.com/media/camera/camerax) · Apache-2.0 |
 | ZXing Core 3.5.3 | Кодирование и распознавание QR | [Исходники ZXing](https://github.com/zxing/zxing/tree/zxing-3.5.3) · Apache-2.0 |
-| ggwave 0.4.3 | Акустическое кодирование и декодирование | [Релиз](https://github.com/ggerganov/ggwave/releases/tag/ggwave-v0.4.3), коммит `a38e38b7373f9adf45baf737a104206664b225a1) · [MIT](app/src/main/cpp/vendor/ggwave/LICENSE) |
+| ggwave 0.4.3 | Акустическое кодирование и декодирование | [Релиз](https://github.com/ggerganov/ggwave/releases/tag/ggwave-v0.4.3), коммит `a38e38b7373f9adf45baf737a104206664b225a1` · [MIT](app/src/main/cpp/vendor/ggwave/LICENSE) |
 | Reed-Solomon внутри ggwave | Коррекция ошибок звуковых кадров | [Лицензия компонента](app/src/main/cpp/vendor/ggwave/src/reed-solomon/LICENSE) |
 
 Интеграция звука ориентировалась на [пример ggwave-java](https://github.com/ggerganov/ggwave-java). Проект использует собственный JNI-адаптер для двоичных пакетов и таймера Android.

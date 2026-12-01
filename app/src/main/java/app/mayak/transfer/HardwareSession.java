@@ -41,12 +41,15 @@ import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.EnumMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 final class HardwareSession implements AutoCloseable {
     interface Events {
@@ -57,13 +60,23 @@ final class HardwareSession implements AutoCloseable {
         void received(Protocol.Payload payload, long millis);
         void finished();
         void error(String message);
+        default void lane(Protocol.Carrier carrier, boolean available, String message) {}
+        default void hybridProgress(int qr, int sound) {}
+        default void hybridRecovery(int blocks) {}
+        default void hybridProgress(int qr, int sound, int total, int recovered) {
+            progress(qr + sound, total, "Собираем данные");
+            hybridProgress(qr, sound);
+            if (recovered > 0) hybridRecovery(recovered);
+        }
     }
 
     private static final int RATE = SoundModem.SAMPLE_RATE;
+    private static final long HYBRID_WINDOW_MS = 180_000;
     private final Context context;
     private final Events events;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService work = Executors.newSingleThreadExecutor();
+    private final ExecutorService audioWork = Executors.newSingleThreadExecutor();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean finished = new AtomicBoolean();
     private final Object audioLock = new Object();
@@ -74,7 +87,9 @@ final class HardwareSession implements AutoCloseable {
     private ImageAnalysis analysis;
     private volatile long receiveStarted;
     private long lastUpdate;
+    private long lastQrUpdate;
     private byte[] luminance;
+    private int lanesEnded, laneFailures;
 
     HardwareSession(Context context, Events events) {
         this.context = context;
@@ -115,10 +130,20 @@ final class HardwareSession implements AutoCloseable {
         return null;
     }
 
-    void sendQr(Protocol.Payload payload) {
+    void sendQr(Protocol.Payload payload) { playQr(payload, null, 0); }
+
+    void sendHybrid(Protocol.Payload payload) {
+        Protocol.HybridFrames frames = new Protocol.HybridFrames(payload);
+        long deadline = SystemClock.uptimeMillis() + HYBRID_WINDOW_MS;
+        playQr(null, frames, deadline);
+        playSound(null, frames, deadline);
+    }
+
+    private void playQr(Protocol.Payload payload, Protocol.HybridFrames hybrid, long deadline) {
         work.execute(() -> {
             try {
-                List<byte[]> frames = Protocol.frames(payload, Protocol.QR_CHUNK);
+                List<byte[]> frames = hybrid == null ? Protocol.frames(payload, Protocol.QR_CHUNK) : hybrid.qr();
+                Function<byte[], String> text = hybrid == null ? Protocol::qrText : Protocol::hybridQrText;
                 QRCodeWriter writer = new QRCodeWriter();
                 List<BitMatrix> codes = new ArrayList<>(frames.size());
                 EnumMap<EncodeHintType, Object> hints = new EnumMap<>(EncodeHintType.class);
@@ -126,10 +151,11 @@ final class HardwareSession implements AutoCloseable {
                 hints.put(EncodeHintType.MARGIN, 4);
                 for (byte[] frame : frames) {
                     if (!active()) return;
-                    codes.add(writer.encode(Protocol.qrText(frame), com.google.zxing.BarcodeFormat.QR_CODE,
+                    codes.add(writer.encode(text.apply(frame), com.google.zxing.BarcodeFormat.QR_CODE,
                             0, 0, hints));
                 }
                 long started = SystemClock.uptimeMillis();
+                long stop = hybrid == null ? started + 180_000 : deadline;
                 int index = 0;
                 do {
                     BitMatrix code = codes.get(index);
@@ -137,20 +163,25 @@ final class HardwareSession implements AutoCloseable {
                     int current = index + 1;
                     post(() -> {
                         events.qr(bitmap);
-                        events.progress(current, frames.size(), "Кадр " + current + " из " + frames.size());
+                        String label = "Кадр " + current + " из " + frames.size();
+                        if (hybrid == null) events.progress(current, frames.size(), label);
+                        else events.lane(Protocol.Carrier.QR, true, label);
                     });
                     if (codes.size() == 1) {
-                        Thread.sleep(180_000);
+                        Thread.sleep(Math.max(0, stop - SystemClock.uptimeMillis()));
                         break;
                     }
                     index = (index + 1) % codes.size();
                     Thread.sleep(175);
-                } while (active() && SystemClock.uptimeMillis() - started < 180_000);
-                if (active()) end();
+                } while (active() && SystemClock.uptimeMillis() < stop);
+                if (active()) {
+                    if (hybrid == null) end();
+                    else finishLane(Protocol.Carrier.QR, null);
+                }
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             } catch (Exception e) {
-                fail("Не удалось показать QR-коды. Выберите файл меньшего размера.");
+                laneError(hybrid != null, Protocol.Carrier.QR, "Не удалось показать QR-коды.");
             }
         });
     }
@@ -168,7 +199,28 @@ final class HardwareSession implements AutoCloseable {
     }
 
     void receiveCamera(LifecycleOwner owner, PreviewView surface, Channel channel) {
-        Protocol.Assembly assembler = new Protocol.Assembly(Protocol.QR_CHUNK, Protocol.MAX_FILE);
+        listenCamera(owner, surface, channel, null);
+    }
+
+    void receiveHybrid(LifecycleOwner owner, PreviewView surface) {
+        Protocol.HybridAssembly shared = new Protocol.HybridAssembly();
+        receiveStarted = SystemClock.uptimeMillis();
+        try {
+            listenCamera(owner, surface, Channel.HYBRID, shared);
+        } catch (RuntimeException cameraFailure) {
+            finishLane(Protocol.Carrier.QR, "Камера недоступна.");
+        }
+        listenSound(shared);
+    }
+
+    private void listenCamera(LifecycleOwner owner, PreviewView surface, Channel channel, Protocol.HybridAssembly hybrid) {
+        Consumer<String> decoded;
+        if (hybrid == null) {
+            Protocol.Assembly assembler = new Protocol.Assembly(Protocol.QR_CHUNK, Protocol.MAX_FILE);
+            decoded = text -> accept(assembler, Protocol.readQr(text), "Собираем файл");
+        } else {
+            decoded = text -> acceptHybrid(hybrid, Protocol.readHybridQr(text), Protocol.Carrier.QR);
+        }
         QRCodeReader reader = new QRCodeReader();
         FlashCodec.Decoder optical = new FlashCodec.Decoder();
         var ready = ProcessCameraProvider.getInstance(context);
@@ -188,7 +240,7 @@ final class HardwareSession implements AutoCloseable {
                 analysis.setAnalyzer(work, image -> {
                     try {
                         if (!active()) return;
-                        if (channel == Channel.QR) readQr(image, reader, assembler);
+                        if (channel != Channel.FLASH) readQr(image, reader, decoded);
                         else readFlash(image, optical);
                     } catch (IllegalArgumentException damaged) {
                         fail("Данные не прошли проверку целостности. Попросите начать передачу заново.");
@@ -196,24 +248,29 @@ final class HardwareSession implements AutoCloseable {
                         image.close();
                     }
                 });
-                receiveStarted = SystemClock.uptimeMillis();
+                if (hybrid == null) receiveStarted = SystemClock.uptimeMillis();
                 Camera camera = provider.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis);
                 surface.setOnClickListener(view -> {
                     var point = surface.getMeteringPointFactory().createPoint(surface.getWidth() / 2f, surface.getHeight() / 2f);
                     camera.getCameraControl().startFocusAndMetering(new FocusMeteringAction.Builder(point,
                             FocusMeteringAction.FLAG_AF).setAutoCancelDuration(3, TimeUnit.SECONDS).build());
                 });
-                events.progress(0, 0, channel == Channel.QR ? "Камера готова · ждём QR-код" : "Камера готова · ждём вспышку");
+                if (hybrid == null) {
+                    events.progress(0, 0, channel == Channel.QR ? "Камера готова · ждём QR-код" : "Камера готова · ждём вспышку");
+                } else {
+                    events.lane(Protocol.Carrier.QR, true, "Камера готова");
+                }
             } catch (Exception e) {
-                fail("Камера недоступна. Проверьте разрешение и закройте другие приложения с камерой.");
+                if (analysis != null) analysis.clearAnalyzer();
+                laneError(hybrid != null, Protocol.Carrier.QR, "Камера недоступна. Проверьте разрешение и закройте другие приложения с камерой.");
             }
         }, ContextCompat.getMainExecutor(context));
     }
 
-    private void readQr(ImageProxy image, QRCodeReader reader, Protocol.Assembly assembler) {
+    private void readQr(ImageProxy image, QRCodeReader reader, Consumer<String> decoded) {
         long now = SystemClock.uptimeMillis();
-        if (now - lastUpdate < 45) return;
-        lastUpdate = now;
+        if (now - lastQrUpdate < 45) return;
+        lastQrUpdate = now;
         ImageProxy.PlaneProxy y = image.getPlanes()[0];
         ByteBuffer source = y.getBuffer();
         int side = Math.min(image.getWidth(), image.getHeight()) * 9 / 10;
@@ -234,7 +291,7 @@ final class HardwareSession implements AutoCloseable {
             String text = reader.decode(new BinaryBitmap(new HybridBinarizer(
                     new PlanarYUVLuminanceSource(luminance, side, side, 0, 0, side, side, false))),
                     java.util.Collections.singletonMap(DecodeHintType.TRY_HARDER, true)).getText();
-            accept(assembler, Protocol.readQr(text), "Собираем файл");
+            decoded.accept(text);
         } catch (ReaderException ignored) {
             // A blurred or absent code is a normal camera frame.
         }
@@ -294,14 +351,48 @@ final class HardwareSession implements AutoCloseable {
         if (result != null) deliver(result, now - receiveStarted);
     }
 
-    void sendSound(Protocol.Payload data) {
-        work.execute(() -> {
+    private void acceptHybrid(Protocol.HybridAssembly assembler, byte[] packet, Protocol.Carrier carrier) {
+        synchronized (assembler) {
+            if (!active()) return;
+            try {
+                Protocol.HybridUpdate update = assembler.accept(packet, carrier);
+                if (update == null) return;
+                post(() -> events.hybridProgress(update.qr(), update.sound(), update.total(), update.recovered()));
+                if (update.payload() != null) deliver(update.payload(), SystemClock.uptimeMillis() - receiveStarted);
+            } catch (IllegalArgumentException damaged) {
+                fail("Данные не прошли проверку SHA-256. Начните передачу заново.");
+            }
+        }
+    }
+
+    private void laneError(boolean hybrid, Protocol.Carrier carrier, String message) {
+        if (hybrid) finishLane(carrier, message);
+        else fail(message);
+    }
+
+    private synchronized void finishLane(Protocol.Carrier carrier, String message) {
+        if (!active()) return;
+        if (message != null) {
+            laneFailures++;
+            post(() -> events.lane(carrier, false, message));
+        }
+        if (++lanesEnded == 2) {
+            if (laneFailures == 2) fail("QR и звук недоступны. Проверьте оба канала и повторите.");
+            else end();
+        }
+    }
+
+    void sendSound(Protocol.Payload data) { playSound(data, null, 0); }
+
+    private void playSound(Protocol.Payload data, Protocol.HybridFrames hybrid, long deadline) {
+        (hybrid == null ? work : audioWork).execute(() -> {
             AudioTrack player = null;
             int handle = -1;
             try {
                 handle = SoundModem.create(false);
                 List<short[]> waveforms = new ArrayList<>();
-                for (byte[] packet : Protocol.frames(data, Protocol.AUDIO_CHUNK)) {
+                List<byte[]> packets = hybrid == null ? Protocol.frames(data, Protocol.AUDIO_CHUNK) : Collections.emptyList();
+                for (byte[] packet : packets) {
                     if (!active()) return;
                     short[] wave = SoundModem.encode(handle, packet);
                     if (wave == null) throw new IllegalStateException("Кодирование звука");
@@ -318,14 +409,36 @@ final class HardwareSession implements AutoCloseable {
                     playback = player;
                     player.play();
                 }
-                post(() -> events.progress(0, waveforms.size(), "Воспроизводим тоны"));
+                if (hybrid == null) post(() -> events.progress(0, waveforms.size(), "Воспроизводим тоны"));
                 long start = SystemClock.elapsedRealtime();
                 short[] gap = new short[RATE / 2];
+                int countFrames = hybrid == null ? waveforms.size() : hybrid.count;
+                int recoveryCount = hybrid == null ? 0 : hybrid.recoveryCount();
+                int soundStep = 0;
+                int recoveryIndex = 0;
+                int directIndex = countFrames - 1;
                 do {
-                    for (int i = 0; i < waveforms.size() && active(); i++) {
-                        short[] wave = waveforms.get(i);
+                    for (int i = 0; i < countFrames && active() &&
+                            (hybrid == null || SystemClock.uptimeMillis() < deadline); i++) {
+                        // Keep direct blocks in the rotation so a short transfer can still finish without QR.
+                        boolean repair = recoveryCount > 0 && soundStep++ % 4 < 3;
+                        short[] wave;
+                        if (hybrid == null) {
+                            wave = waveforms.get(i);
+                        } else if (repair) {
+                            wave = SoundModem.encodeFastest(handle, hybrid.recovery(recoveryIndex));
+                            recoveryIndex = (recoveryIndex + 1) % recoveryCount;
+                        } else {
+                            wave = SoundModem.encodeFastest(handle, hybrid.sound(directIndex));
+                            directIndex = directIndex == 0 ? countFrames - 1 : directIndex - 1;
+                        }
+                        if (wave == null) throw new IllegalStateException("Кодирование звука");
                         int number = i + 1;
-                        post(() -> events.progress(number, waveforms.size(), "Звучит блок " + number + " из " + waveforms.size()));
+                        post(() -> {
+                            String label = repair ? "Звучит блок восстановления" : "Звучит блок " + number + " из " + countFrames;
+                            if (hybrid == null) events.progress(number, countFrames, label);
+                            else events.lane(Protocol.Carrier.SOUND, true, label);
+                        });
                         for (int offset = 0; offset < wave.length && active();) {
                             int count = Math.min(2048, wave.length - offset);
                             int written = player.write(wave, offset, count, AudioTrack.WRITE_BLOCKING);
@@ -336,10 +449,14 @@ final class HardwareSession implements AutoCloseable {
                         }
                         if (active()) player.write(gap, 0, gap.length, AudioTrack.WRITE_BLOCKING);
                     }
-                } while (active() && SystemClock.elapsedRealtime() - start < 160_000);
-                if (active()) end();
+                } while (active() && (hybrid == null ? SystemClock.elapsedRealtime() - start < 160_000 :
+                        SystemClock.uptimeMillis() < deadline));
+                if (active()) {
+                    if (hybrid == null) end();
+                    else finishLane(Protocol.Carrier.SOUND, null);
+                }
             } catch (RuntimeException | LinkageError e) {
-                fail("Не удалось запустить звук. Проверьте аудиовыход телефона.");
+                laneError(hybrid != null, Protocol.Carrier.SOUND, "Не удалось запустить звук. Проверьте аудиовыход телефона.");
             } finally {
                 synchronized (audioLock) {
                     playback = null;
@@ -350,9 +467,11 @@ final class HardwareSession implements AutoCloseable {
         });
     }
 
+    void receiveSound() { listenSound(null); }
+
     @android.annotation.SuppressLint("MissingPermission")
-    void receiveSound() {
-        work.execute(() -> {
+    private void listenSound(Protocol.HybridAssembly hybrid) {
+        (hybrid == null ? work : audioWork).execute(() -> {
             AudioRecord recorder = null;
             int handle = -1;
             try {
@@ -370,20 +489,24 @@ final class HardwareSession implements AutoCloseable {
                     if (!active()) return;
                     capture = recorder;
                     recorder.startRecording();
-                    receiveStarted = SystemClock.uptimeMillis();
+                    if (hybrid == null) receiveStarted = SystemClock.uptimeMillis();
                 }
-                post(() -> events.progress(0, 0, "Микрофон включён · слушаем тоны"));
+                if (hybrid == null) post(() -> events.progress(0, 0, "Микрофон включён · слушаем тоны"));
+                else post(() -> events.lane(Protocol.Carrier.SOUND, true, "Микрофон включён"));
                 Protocol.Assembly assembler = new Protocol.Assembly(Protocol.AUDIO_CHUNK, Protocol.MAX_SOUND);
                 short[] samples = new short[2048];
                 float noise = .01f;
                 while (active()) {
                     int count = recorder.read(samples, 0, samples.length, AudioRecord.READ_BLOCKING);
                     if (count <= 0) {
-                        if (active()) fail("Микрофон прервал запись. Запустите приём снова.");
+                        if (active()) laneError(hybrid != null, Protocol.Carrier.SOUND, "Микрофон прервал запись. Запустите приём снова.");
                         return;
                     }
                     byte[] frame = SoundModem.decode(handle, samples, count);
-                    if (frame != null) accept(assembler, frame, "Декодируем");
+                    if (frame != null) {
+                        if (hybrid == null) accept(assembler, frame, "Декодируем");
+                        else acceptHybrid(hybrid, frame, Protocol.Carrier.SOUND);
+                    }
                     float rms = volume(samples, 0, count);
                     if (assembler.received() == 0) noise = Math.min(rms, noise * .94f + rms * .06f);
                     if (SystemClock.uptimeMillis() - lastUpdate > 125) meter(samples, 0, count, noise);
@@ -391,7 +514,7 @@ final class HardwareSession implements AutoCloseable {
             } catch (IllegalArgumentException damaged) {
                 fail("Звуковые данные не прошли проверку. Попробуйте передать ещё раз.");
             } catch (RuntimeException | LinkageError e) {
-                fail("Микрофон недоступен. Проверьте разрешение и закройте другие приложения с записью.");
+                laneError(hybrid != null, Protocol.Carrier.SOUND, "Микрофон недоступен. Проверьте разрешение и закройте другие приложения с записью.");
             } finally {
                 synchronized (audioLock) {
                     capture = null;
@@ -476,5 +599,6 @@ final class HardwareSession implements AutoCloseable {
             }
         }
         work.shutdownNow();
+        audioWork.shutdownNow();
     }
 }

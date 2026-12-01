@@ -1,5 +1,6 @@
 package app.mayak.transfer;
 
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -11,13 +12,14 @@ import android.util.TypedValue;
 import android.view.View;
 
 final class SignalArtwork {
-    enum Mark { BEACON, QR, SOUND, FLASH, FILE, SEND, RECEIVE, HOME, HISTORY, METRICS, CHECK, BACK, NEXT, ERROR }
+    enum Mark { BEACON, QR, SOUND, FLASH, HYBRID, FILE, SEND, RECEIVE, HOME, HISTORY, METRICS, CHECK, BACK, NEXT, ERROR }
 
     static Mark mark(Channel channel) {
         return switch (channel) {
             case QR -> Mark.QR;
             case SOUND -> Mark.SOUND;
             case FLASH -> Mark.FLASH;
+            case HYBRID -> Mark.HYBRID;
         };
     }
 
@@ -60,6 +62,13 @@ final class SignalArtwork {
                     c.drawRoundRect(3, 15, 9, 21, 1.3f, 1.3f, paint);
                     line(c, 14, 14, 18, 14, 18, 18, 21, 18, 21, 21);
                     line(c, 14, 18, 14, 21, 17, 21);
+                }
+                case HYBRID -> {
+                    c.drawRoundRect(3, 4, 10, 11, 1.3f, 1.3f, paint);
+                    c.drawRoundRect(3, 14, 10, 21, 1.3f, 1.3f, paint);
+                    line(c, 14, 9, 14, 15);
+                    line(c, 18, 5, 18, 19);
+                    line(c, 22, 9, 22, 15);
                 }
                 case SOUND -> {
                     line(c, 3, 10, 3, 14);
@@ -171,6 +180,9 @@ final class SignalArtwork {
         private final float dp;
         private int count;
         private int prefix;
+        private int revealFrom;
+        private float reveal = 1;
+        private ValueAnimator bitMotion;
 
         Bits(Context context, boolean showValues) {
             super(context);
@@ -186,6 +198,7 @@ final class SignalArtwork {
         void update(int received, int value) {
             int clamped = Math.max(0, Math.min(8, received));
             if (clamped == count && value == prefix) return;
+            int previous = count;
             count = clamped;
             prefix = value;
             StringBuilder description = new StringBuilder(count + " из 8 бит");
@@ -193,10 +206,31 @@ final class SignalArtwork {
                 for (int i = 0; i < count; i++) description.append(i == 0 ? ". " : " ").append(bit(i));
             }
             setContentDescription(description);
+            if (bitMotion != null) bitMotion.cancel();
+            reveal = 1;
+            if (count > previous && isAttachedToWindow() && ValueAnimator.areAnimatorsEnabled()) {
+                revealFrom = previous;
+                reveal = 0;
+                bitMotion = ValueAnimator.ofFloat(0, 1).setDuration(150);
+                bitMotion.addUpdateListener(animator -> {
+                    reveal = (float) animator.getAnimatedValue();
+                    invalidate();
+                });
+                bitMotion.start();
+            }
             invalidate();
         }
 
         private int bit(int i) { return (prefix >>> (count - 1 - i)) & 1; }
+
+        @Override protected void onDetachedFromWindow() {
+            if (bitMotion != null) {
+                bitMotion.cancel();
+                bitMotion = null;
+            }
+            reveal = 1;
+            super.onDetachedFromWindow();
+        }
 
         @Override protected void onDraw(Canvas c) {
             float slot = getWidth() / 8f;
@@ -207,6 +241,7 @@ final class SignalArtwork {
                 boolean high = known && bit(i) == 1;
                 float left = slot * i, right = left + slot - dp * 3;
                 float height = dp * (high ? 13 : known ? 5 : 2);
+                if (known && i >= revealFrom) height = dp * 2 + (height - dp * 2) * reveal;
                 paint.setColor(tint(channel, high ? 255 : known ? 155 : 54));
                 c.drawRoundRect(left, bottom - height, right, bottom, dp * 2, dp * 2, paint);
                 if (showValues) {
