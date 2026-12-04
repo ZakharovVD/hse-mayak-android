@@ -4,6 +4,7 @@ import static app.mayak.transfer.Design.*;
 
 import android.Manifest;
 import android.animation.ValueAnimator;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
@@ -57,7 +58,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class MainActivity extends ComponentActivity {
-    enum Page { HOME, COMPOSE, RECEIVE, PREPARE, TRANSMIT, LISTEN, RESULT, HISTORY, METRICS, ERROR, PRIVACY }
+    enum Page { HOME, COMPOSE, RECEIVE, PREPARE, TRANSMIT, LISTEN, CHAT, RESULT, HISTORY, METRICS, ERROR, PRIVACY }
     private static final int DARK = 0xff172321;
     private static final int GOOD_PANEL = 0xff1b3028;
     private static final int BAD_PANEL = 0xff302727;
@@ -67,12 +68,15 @@ public final class MainActivity extends ComponentActivity {
     private static final Locale RU = Locale.forLanguageTag("ru-RU");
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private String receiptAccessKey = "";
     private Design ui;
     private Journal journal;
     private Page page = Page.HOME;
     private LinearLayout root, body;
     private FrameLayout badgeSlot;
     private Channel mode = Channel.QR;
+    private SoundProfile soundProfile = SoundProfile.ULTRA;
+    private AlertDialog tuningDialog;
     private Protocol.Kind kind = Protocol.Kind.FILE;
     private Protocol.Payload file, outgoing, incoming;
     private String text = "", code = "";
@@ -100,6 +104,21 @@ public final class MainActivity extends ComponentActivity {
     private SignalArtwork.Bits opticalBits;
     private ImageView qrImage;
     private boolean didHaptic;
+    private final ArrayList<ChatEntry> chatLog = new ArrayList<>();
+    private ChatView chat;
+    private String chatDraft = "", chatQuote = "";
+    private boolean chatListening;
+    private boolean chatLoadingAttachment;
+    private Protocol.Payload chatFile, chatAttachment;
+    private ChatSend chatSending;
+    private final Protocol.SoundInbox chatInbox = new Protocol.SoundInbox(null, ChatLink.DEDUPLICATION_WINDOW);
+    private ChatLink chatLink;
+    private final java.util.LinkedHashMap<Integer,String> peerNames = new java.util.LinkedHashMap<>();
+
+    private record ChatEntry(Protocol.Payload payload, boolean received, long timestamp, long id, int receipt) {
+        ChatEntry withReceipt(int next) { return new ChatEntry(payload,received,timestamp,id,next); }
+    }
+    private record ChatSend(Protocol.Payload payload, String draft, String quote) {}
 
     private final ActivityResultLauncher<String[]> pickDocument = registerForActivityResult(
             new ActivityResultContracts.OpenDocument(), uri -> {
@@ -174,18 +193,79 @@ public final class MainActivity extends ComponentActivity {
                 if (hasHybridPermissions()) listen();
                 else failScreen("Нет доступа к камере или микрофону. Для «QR + звук» нужны оба разрешения.", true);
             });
+    private final ActivityResultLauncher<String> permitChat = registerForActivityResult(
+            new ActivityResultContracts.RequestPermission(), granted -> {
+                if (page != Page.CHAT) return;
+                if (granted) startChat();
+                else chatUnavailable("Для общения разрешите доступ к микрофону.");
+            });
+    private final ActivityResultLauncher<String[]> pickChatDocument = registerForActivityResult(
+            new ActivityResultContracts.OpenDocument(), uri -> {
+                if (uri == null) return;
+                chatLoadingAttachment = true;
+                refreshChatSend();
+                io.execute(() -> {
+                    try {
+                        Protocol.Payload payload = Documents.readSoundAttachment(getContentResolver(), uri);
+                        handler.post(() -> {
+                            if (isDestroyed()) return;
+                            chatAttachment = payload;
+                            chatLoadingAttachment = false;
+                            refreshChatAccessory(true);
+                        });
+                    } catch (Exception error) {
+                        String message = error instanceof IllegalArgumentException ? error.getMessage() :
+                                "Не удалось прочитать файл. Выберите доступный документ.";
+                        handler.post(() -> {
+                            if (isDestroyed()) return;
+                            chatLoadingAttachment = false;
+                            refreshChatSend();
+                            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                        });
+                    }
+                });
+            });
+    private final ActivityResultLauncher<String> saveChatDocument = registerForActivityResult(
+            new ActivityResultContracts.CreateDocument("application/octet-stream"), uri -> {
+                Protocol.Payload payload = chatFile;
+                chatFile = null;
+                if (uri == null || payload == null) return;
+                io.execute(() -> {
+                    String message;
+                    try {
+                        Documents.write(getContentResolver(), uri, payload);
+                        message = "Файл сохранён";
+                    } catch (Exception failure) {
+                        message = "Не удалось сохранить файл";
+                    }
+                    String status = message;
+                    handler.post(() -> {
+                        if (!isDestroyed()) Toast.makeText(this, status, Toast.LENGTH_SHORT).show();
+                    });
+                });
+            });
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        var prefs=getSharedPreferences("chat.identity",MODE_PRIVATE);
+        var entropy=new java.security.SecureRandom();
+        int station=prefs.getInt("station",0);
+        if(!ChatLink.member(station)) {
+            station=0x6d000000|(entropy.nextInt()&0xffffff);
+            prefs.edit().putInt("station",station).apply();
+        }
+        chatLink=new ChatLink(station,android.os.Build.MANUFACTURER,entropy);
         ui = new Design(this);
         journal = new Journal(this);
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         getWindow().setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() { back(); }
         });
         if (state != null) {
             mode = Channel.valueOf(state.getString("mode", "QR"));
+            soundProfile = SoundProfile.valueOf(state.getString("soundProfile", SoundProfile.ULTRA.name()));
             kind = Protocol.Kind.valueOf(state.getString("kind", "FILE"));
             file = restore(state, "file");
             incoming = restore(state, "incoming");
@@ -203,6 +283,22 @@ public final class MainActivity extends ComponentActivity {
                 hybridTotal = counts[3];
             }
             Page prior = Page.valueOf(state.getString("page", "HOME"));
+            chatDraft = state.getString("chatDraft", "");
+            chatQuote = state.getString("chatQuote", "");
+            Bundle names=state.getBundle("chatPeers");
+            if(names!=null) for(String k:names.keySet()) peerNames.put(Integer.parseInt(k),names.getString(k));
+            chatFile = restore(state, "chatFile");
+            chatAttachment = restore(state, "chatAttachment");
+            for (int i = 0; i < Math.min(24, state.getInt("chatLength")); i++) {
+                String key = "chat-" + i;
+                Protocol.Payload payload = restore(state, key);
+                if (payload != null) chatLog.add(new ChatEntry(payload, state.getBoolean(key + "Received"),
+                        state.getLong(key + "Time", System.currentTimeMillis()),state.getLong(key+"Id"),state.getInt(key+"Receipt")));
+            }
+            if (prior == Page.CHAT) {
+                soundChat();
+                return;
+            }
             if (prior == Page.RESULT && incoming != null) { result(); return; }
             if (prior == Page.COMPOSE) { compose(); return; }
             if (prior == Page.RECEIVE) { receivePicker(); return; }
@@ -217,6 +313,7 @@ public final class MainActivity extends ComponentActivity {
         super.onSaveInstanceState(out);
         out.putString("page", page.name());
         out.putString("mode", mode.name());
+        out.putString("soundProfile", soundProfile.name());
         out.putString("kind", kind.name());
         out.putString("text", text);
         out.putString("code", code);
@@ -228,6 +325,23 @@ public final class MainActivity extends ComponentActivity {
             out.putIntArray("hybridCounts", new int[]{hybridQrCount, hybridSoundCount, hybridRecoveredCount, hybridTotal});
         }
         if (savedUri != null) out.putString("savedUri", savedUri.toString());
+        out.putString("chatDraft", chatDraft);
+        out.putString("chatQuote", chatQuote);
+        Bundle names=new Bundle();
+        for(var peer:peerNames.entrySet()) names.putString(String.valueOf(peer.getKey()),peer.getValue());
+        out.putBundle("chatPeers",names);
+        out.putInt("chatLength", chatLog.size());
+        store(out, "chatFile", chatFile);
+        store(out, "chatAttachment", chatAttachment);
+        for (int i = 0; i < chatLog.size(); i++) {
+            ChatEntry entry = chatLog.get(i);
+            String key = "chat-" + i;
+            store(out, key, entry.payload());
+            out.putBoolean(key + "Received", entry.received());
+            out.putLong(key + "Time", entry.timestamp());
+            out.putLong(key+"Id",entry.id());
+            out.putInt(key+"Receipt",entry.receipt());
+        }
     }
 
     private static void store(Bundle state, String key, Protocol.Payload p) {
@@ -244,13 +358,19 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void screen(Page target, String title, Channel badge) {
+        screen(target, title, badge, null);
+    }
+
+    private void screen(Page target, String title, Channel badge, View subtitle) {
+        if (chat != null) chat.closeMenu();
+        if (page == Page.CHAT && target != Page.CHAT) hideKeyboard();
         page = target;
         root = ui.col();
         root.setBackgroundColor(NIGHT);
         ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
             Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
             Insets keyboard = insets.getInsets(WindowInsetsCompat.Type.ime());
-            root.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, keyboard.bottom));
+            view.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, keyboard.bottom));
             return insets;
         });
         LinearLayout header = ui.row();
@@ -272,13 +392,20 @@ public final class MainActivity extends ComponentActivity {
         TextView titleView = ui.text(title, 19, INK, true);
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, -2, 1);
         if (header.getChildCount() > 0) titleParams.leftMargin = ui.dp(11);
-        header.addView(titleView, titleParams);
+        if (subtitle == null) header.addView(titleView, titleParams);
+        else {
+            LinearLayout titles = ui.col();
+            ui.add(titles, titleView, 0);
+            ui.add(titles, subtitle, 2);
+            header.addView(titles, titleParams);
+        }
         badgeSlot = badge == null ? null : new FrameLayout(this);
         if (badgeSlot != null) {
             updateBadge(badge);
             header.addView(badgeSlot, new LinearLayout.LayoutParams(-2, -2));
         }
-        root.addView(header, new LinearLayout.LayoutParams(-1, ui.dp(56)));
+        header.setMinimumHeight(ui.dp(56));
+        root.addView(header, new LinearLayout.LayoutParams(-1, -2));
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setClipToPadding(false);
@@ -297,11 +424,14 @@ public final class MainActivity extends ComponentActivity {
         reticle = null;
         opticalBits = null;
         qrImage = null;
+        chat = null;
+        chatListening = false;
+        chatSending = null;
     }
 
     private void updateBadge(Channel badge) {
         badgeSlot.removeAllViews();
-        badgeSlot.addView(channelChip(badge, false), new FrameLayout.LayoutParams(-2, -2));
+        badgeSlot.addView(channelChip(badge), new FrameLayout.LayoutParams(-2, -2));
     }
 
     private void navigation() {
@@ -388,29 +518,18 @@ public final class MainActivity extends ComponentActivity {
         banner.addView(fade, new FrameLayout.LayoutParams(-1, -1));
         LinearLayout copy = ui.col();
         ui.inset(copy, 17, 17);
-        TextView big = ui.text("Передача\nбез сети", 35, INK, true);
+        TextView big = ui.text("Передача без сети", 27, INK, true);
         big.setLetterSpacing(-.057f);
         ui.add(copy, big, 0);
-        ui.add(copy, ui.text("Светом или звуком между телефонами", 13, MUTED, false), 7);
+        ui.add(copy, ui.text("QR-коды, звук и вспышки", 14, INK, false), 5);
         banner.addView(copy, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
         var configuration = getResources().getConfiguration();
-        boolean narrow = configuration.screenWidthDp < 380;
-        boolean twoRows = narrow || configuration.fontScale > 1.15f;
-        ui.addFixed(body, banner, narrow ? 210 : 244, 0);
-        LinearLayout pills = ui.row();
-        for (Channel channel : Channel.values()) {
-            if (twoRows && channel == Channel.FLASH) {
-                ui.add(body, pills, 10);
-                pills = ui.row();
-            }
-            LinearLayout p = channelChip(channel, true);
-            LinearLayout.LayoutParams pos = new LinearLayout.LayoutParams(0, -2, 1);
-            pos.setMargins(ui.dp(2), 0, ui.dp(2), 0);
-            pills.addView(p, pos);
-        }
-        ui.add(body, pills, twoRows ? 5 : 10);
+        int bannerHeight = configuration.screenWidthDp < 380 ? 128 : 148;
+        ui.addFixed(body, banner, Math.max(bannerHeight, Math.round(112 * configuration.fontScale)), 0);
         ui.add(body, tileAction(SignalArtwork.Mark.SEND, "Отправить", "Файл, текст или код", GOLD, this::compose), 13);
         ui.add(body, tileAction(SignalArtwork.Mark.RECEIVE, "Принять", "Выбрать способ приёма", PANEL, this::receivePicker), 9);
+        ui.add(body, tileAction(SignalArtwork.Mark.SOUND, "Звуковой чат", "Переписка по звуку",
+                Channel.SOUND.color, this::openSoundChat), 9);
         ui.add(body, ui.button(getString(R.string.privacy_title), MUTED, Color.TRANSPARENT, this::privacy), 8);
     }
 
@@ -420,15 +539,16 @@ public final class MainActivity extends ComponentActivity {
         ui.add(body, info(getString(R.string.privacy_sensors_title), getString(R.string.privacy_sensors), INK, PANEL, LINE), 14);
         ui.add(body, info(getString(R.string.privacy_transfer_title), getString(R.string.privacy_transfer), INK, PANEL, LINE), 10);
         ui.add(body, info(getString(R.string.privacy_storage_title), getString(R.string.privacy_storage), INK, PANEL, LINE), 10);
+        ui.add(body, info(getString(R.string.privacy_registry_title), getString(R.string.privacy_registry), INK, PANEL, LINE), 10);
         ui.add(body, info(getString(R.string.privacy_support_title), getString(R.string.privacy_support), INK, PANEL, LINE), 10);
     }
 
-    private LinearLayout channelChip(Channel channel, boolean fill) {
+    private LinearLayout channelChip(Channel channel) {
         LinearLayout chip = ui.row();
         chip.setGravity(Gravity.CENTER);
         int tint = channel.color;
-        chip.setBackground(ui.card(SignalArtwork.tint(tint, fill ? 27 : 12), SignalArtwork.tint(tint, 40), 8));
-        ui.inset(chip, fill ? 3 : 8, 5);
+        chip.setBackground(ui.card(SignalArtwork.tint(tint, 12), SignalArtwork.tint(tint, 40), 8));
+        ui.inset(chip, 8, 5);
         chip.addView(new SignalArtwork.Icon(this, SignalArtwork.mark(channel), tint, 11),
                 new LinearLayout.LayoutParams(ui.dp(15), ui.dp(15)));
         TextView label = ui.label(channel.label, tint);
@@ -677,6 +797,7 @@ public final class MainActivity extends ComponentActivity {
             case SOUND -> {
                 heading("Передать звуком", "Положите телефоны рядом, динамиком к микрофону.");
                 ui.add(body, payloadCard(outgoing), 13);
+                ui.add(body, soundProfiles(), 10);
                 ui.add(body, info("Выход · динамик телефона", "Отсоедините наушники. Сначала откройте приём звука на втором телефоне.",
                         mode.color, AUDIO_PANEL, 0xff514764), 10);
                 footer("Воспроизвести сигнал", mode.color, this::transmit, "Сменить способ", this::compose);
@@ -745,7 +866,7 @@ public final class MainActivity extends ComponentActivity {
                 if (hybrid) hybridPanel(false);
             }
             case SOUND -> {
-                heading("Звучит сигнал", "Приёмник слушает тоны на втором телефоне.");
+                heading("Звучит сигнал", soundProfile.label + " · " + soundProfile.hint);
                 audioPanel(false);
             }
             case FLASH -> {
@@ -802,7 +923,7 @@ public final class MainActivity extends ComponentActivity {
             if (mode == Channel.HYBRID) active.sendHybrid(outgoing);
             else active.sendQr(outgoing);
         } else if (mode == Channel.SOUND) {
-            active.sendSound(outgoing);
+            active.sendSound(outgoing, soundProfile, SoundTuning.load(this, soundProfile));
         } else {
             active.sendFlash(outgoing.bytes[0], false);
         }
@@ -819,7 +940,8 @@ public final class MainActivity extends ComponentActivity {
         ui.add(accessCard, accessTitle, 0);
         ui.add(accessCard, ui.text("Системный запрос появится при первом запуске приёма.", 12, MUTED, false), 6);
         ui.add(body, accessCard, 12);
-        TextView primary = footer("", mode.color, this::beginListening, null, null);
+        TextView primary = footer("", mode.color, this::beginListening, "Звуковой чат", this::openSoundChat);
+        View chatAction = body.getChildAt(body.getChildCount() - 1);
         Runnable render = () -> {
             accessTitle.setText(switch (mode) {
                 case SOUND -> "Для звука нужен микрофон";
@@ -833,6 +955,7 @@ public final class MainActivity extends ComponentActivity {
                 default -> "Открыть камеру";
             });
             primary.setBackground(ui.ripple(ui.card(mode.color, 0, 14), 14));
+            chatAction.setVisibility(mode == Channel.SOUND ? View.VISIBLE : View.GONE);
             updateBadge(mode);
         };
         for (Channel channel : Channel.values()) {
@@ -844,6 +967,271 @@ public final class MainActivity extends ComponentActivity {
         }
         choices.select(mode, false);
         render.run();
+    }
+
+    private View soundProfiles() { return soundProfiles(false); }
+
+    private View soundProfiles(boolean compact) {
+        LinearLayout panel = compact ? ui.col() : ui.tile(AUDIO_PANEL, 0xff514764, 16);
+        if (compact) panel.setBackground(ui.card(PANEL, 0, 14));
+        else ui.add(panel, ui.label("ПРОФИЛЬ ОТПРАВКИ", Channel.SOUND.color), 0);
+        LinearLayout choices = ui.row();
+        SoundProfile[] profiles = {SoundProfile.ULTRA, SoundProfile.QUIET, SoundProfile.FAST, SoundProfile.ROBUST};
+        TextView[] buttons = new TextView[profiles.length];
+        TextView hint = ui.text("", 12, MUTED, false);
+        Runnable update = () -> {
+            for (int i = 0; i < profiles.length; i++) {
+                boolean selected = profiles[i] == soundProfile;
+                buttons[i].setSelected(selected);
+                buttons[i].setTextColor(selected ? DARK : compact ? MUTED : INK);
+                int fill = selected ? Channel.SOUND.color : PANEL;
+                buttons[i].setBackground(ui.ripple(ui.card(fill, compact ? 0 : LINE, 10), 10));
+            }
+            if (!compact) hint.setText(soundProfile.hint);
+        };
+        for (int i = 0; i < profiles.length; i++) {
+            SoundProfile profile = profiles[i];
+            TextView button = ui.button(profile.label, INK, PANEL, () -> {
+                soundProfile = profile;
+                update.run();
+            });
+            button.setTextSize(12);
+            if (compact) {
+                button.setMinHeight(ui.dp(48));
+                button.setTooltipText(profile.hint);
+                button.setContentDescription(profile.label + ". " + profile.hint);
+            }
+            ui.inset(button, 3, 7);
+            LinearLayout.LayoutParams position = new LinearLayout.LayoutParams(0, -1,
+                    compact && profile == SoundProfile.ROBUST ? 1.25f : 1f);
+            if (i > 0) position.leftMargin = ui.dp(4);
+            choices.addView(button, position);
+            buttons[i] = button;
+        }
+        FrameLayout tune = new FrameLayout(this);
+        tune.addView(new SignalArtwork.Icon(this, SignalArtwork.Mark.TUNE, Channel.SOUND.color, 20),
+                new FrameLayout.LayoutParams(-1, -1));
+        tune.setContentDescription("Настройки звука");
+        tune.setTooltipText("Настройки звука");
+        tune.setFocusable(true);
+        tune.setBackground(ui.ripple(ui.card(Color.TRANSPARENT, 0, 12), 12));
+        tune.setOnClickListener(v -> {
+            Protocol.Payload sample = compact ? chatAttachment : outgoing;
+            if (compact && sample == null && !chatDraft.trim().isEmpty()) {
+                byte[] bytes = chatMessage().getBytes(StandardCharsets.UTF_8);
+                if (bytes.length <= Protocol.MAX_SOUND) sample = new Protocol.Payload(Protocol.Kind.TEXT, "Сообщение", bytes);
+            }
+            tuningDialog = new SoundTuningDialog(ui, soundProfile, compact, sample).show();
+            tuningDialog.setOnDismissListener(d -> tuningDialog = null);
+        });
+        choices.addView(tune, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
+        ui.add(panel, choices, compact ? 0 : 8);
+        if (!compact) ui.add(panel, hint, 7);
+        update.run();
+        return panel;
+    }
+
+    private void openSoundChat() {
+        soundChat();
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startChat();
+        else permitChat.launch(Manifest.permission.RECORD_AUDIO);
+    }
+
+    private void soundChat() {
+        endSession();
+        mode = Channel.SOUND;
+        LinearLayout microphone = ui.row();
+        screen(Page.CHAT, "Звуковой чат", null, microphone);
+        chat = new ChatView(ui, root, body, microphone, soundProfiles(true), this::retryChatPermission, chatDraft, value -> {
+            chatDraft = value;
+            refreshChatSend();
+        }, this::chooseChatAttachment, () -> {
+            if (chatAttachment != null) chatAttachment = null;
+            else chatQuote = "";
+            refreshChatAccessory(false);
+        }, this::sendChat, this::chatSeen);
+        for (ChatEntry entry : chatLog) addChatLine(entry, false, false);
+        chat.goToEnd(false);
+        refreshChatAccessory(false);
+    }
+
+    private void retryChatPermission() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startChat();
+        else if (shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+            permitChat.launch(Manifest.permission.RECORD_AUDIO);
+        } else {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", getPackageName(), null)));
+        }
+    }
+
+    private void chooseChatAttachment() {
+        try {
+            pickChatDocument.launch(new String[]{"*/*"});
+        } catch (android.content.ActivityNotFoundException unavailable) {
+            Toast.makeText(this, "Выбор файла недоступен", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void refreshChatAccessory(boolean animate) {
+        if (chat == null) return;
+        chat.draftAccessory(chatAttachment, chatQuote, animate);
+        refreshChatSend();
+    }
+
+    private String chatMessage() {
+        return chatQuote.isEmpty() ? chatDraft : "> " + chatQuote + "\n" + chatDraft;
+    }
+
+    private boolean canSendChat(int count) {
+        return chatListening && chatSending == null && !chatLoadingAttachment && count <= Protocol.MAX_SOUND
+                && (chatAttachment != null || !chatDraft.trim().isEmpty());
+    }
+
+    private void refreshChatSend() {
+        if (chat == null) return;
+        int count = chatAttachment != null ? chatAttachment.bytes.length :
+                chatMessage().getBytes(StandardCharsets.UTF_8).length;
+        chat.updateDraft(count, canSendChat(count), chatLoadingAttachment);
+    }
+
+    private void startChat() {
+        if (page != Page.CHAT || session != null) return;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            chatUnavailable("Для общения разрешите доступ к микрофону.");
+            return;
+        }
+        chat.retry.setVisibility(View.GONE);
+        chat.connection("Подключаем микрофон…", false, false);
+        startSession();
+        session.startSoundConversation(chatInbox,chatLink);
+        long cutoff = System.currentTimeMillis() - ChatLink.EXPIRY;
+        for (ChatEntry entry : chatLog) {
+            if (entry.received() && entry.id() != 0 && entry.timestamp() >= cutoff) {
+                chatLink.receipt(entry.id(), entry.receipt(), SystemClock.uptimeMillis());
+            }
+        }
+        chat.visibleMessages();
+    }
+
+    private void chatUnavailable(String message) {
+        endSession();
+        chatListening = false;
+        chatSending = null;
+        chat.connection(message, false, false);
+        chat.retry.setVisibility(View.VISIBLE);
+        refreshChatSend();
+    }
+
+    private void sendChat() {
+        if (session == null) return;
+        byte[] bytes = chatAttachment == null ? chatMessage().getBytes(StandardCharsets.UTF_8) : chatAttachment.bytes;
+        if (!canSendChat(bytes.length)) return;
+        Protocol.Payload payload = chatAttachment != null ? chatAttachment :
+                new Protocol.Payload(Protocol.Kind.TEXT, "Сообщение", bytes);
+        if (session.sendConversation(payload, soundProfile, SoundTuning.load(this, soundProfile))) {
+            chatSending = new ChatSend(payload, chatDraft, chatQuote);
+            chatListening = false;
+            chat.connection("Готовим звуковой сигнал…", false, true);
+            refreshChatSend();
+        }
+    }
+
+    private void chatLine(Protocol.Payload payload, boolean received) {
+        chatLine(payload,received,0);
+    }
+    private void chatLine(Protocol.Payload payload, boolean received,long id) {
+        boolean trim = chatLog.size() == 24;
+        if (trim) chatLog.remove(0);
+        ChatEntry entry = new ChatEntry(payload,received,System.currentTimeMillis(),id,received ? ChatLink.DELIVERED : 0);
+        chatLog.add(entry);
+        addChatLine(entry, true, trim);
+    }
+
+    private void addChatLine(ChatEntry entry, boolean animate, boolean trim) {
+        Protocol.Payload payload = entry.payload();
+        Runnable save = payload.kind == Protocol.Kind.FILE ? () -> saveChatAttachment(payload) : null;
+        chat.append(payload,entry.received(),entry.id(),entry.received() && entry.receipt()<ChatLink.SEEN,
+                chatMeta(entry),animate,trim,() -> copyChat(payload.preview()),
+                payload.kind == Protocol.Kind.TEXT ? this::replyToChat : null, save);
+    }
+
+    private String chatMeta(ChatEntry e) {
+        String time=android.text.format.DateFormat.getTimeFormat(this).format(e.timestamp());
+        if(e.id()==0) return time;
+        int author=ChatLink.author(e.id());
+        if(e.received()) return (ChatLink.member(author) ? ChatLink.label(author,peerNames.get(author)) : "Собеседник")+"  ·  "+time;
+        String receipt=e.receipt()==ChatLink.SEEN ? "Просмотрено" : e.receipt()==ChatLink.DELIVERED ? "Доставлено" : "Воспроизведено";
+        return time+"  ·  "+receipt;
+    }
+    private boolean chatSeen(long id) {
+        if(page!=Page.CHAT || session==null || !hasWindowFocus()) return false;
+        for(int i=0;i<chatLog.size();i++) {
+            ChatEntry entry=chatLog.get(i);
+            if(entry.received() && entry.id()==id) {
+                chatLog.set(i,entry.withReceipt(ChatLink.SEEN));
+                chatLink.receipt(id,ChatLink.SEEN,SystemClock.uptimeMillis());
+                return true;
+            }
+        }
+        return false;
+    }
+    private void handlePeer(ChatLink.Control frame) {
+        if(page!=Page.CHAT || chat==null) return;
+        if(peerNames.size()>=32 && !peerNames.containsKey(frame.sender())) peerNames.remove(peerNames.keySet().iterator().next());
+        peerNames.put(frame.sender(),frame.alias());
+        chat.peer(ChatLink.label(frame.sender(),frame.alias()));
+        for(int i=0;i<chatLog.size();i++) {
+            ChatEntry entry=chatLog.get(i);
+            if(!entry.received() && ChatLink.confirms(frame.stage()) && entry.id()==frame.reference()
+                    && ChatLink.author(entry.id())==chatLink.self && frame.stage()>entry.receipt()) {
+                entry=entry.withReceipt(frame.stage());
+                chatLog.set(i,entry);
+                chat.metadata(entry.id(),chatMeta(entry));
+            } else if(entry.received() && ChatLink.author(entry.id())==frame.sender()) {
+                chat.metadata(entry.id(),chatMeta(entry));
+            }
+        }
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if(focused && chat!=null && page==Page.CHAT) chat.visibleMessages();
+    }
+
+    private void copyChat(String value) {
+        try {
+            getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Сообщение", value));
+            if (android.os.Build.VERSION.SDK_INT < 33) {
+                Toast.makeText(this, "Скопировано", Toast.LENGTH_SHORT).show();
+            }
+        } catch (RuntimeException unavailable) {
+            Toast.makeText(this, "Не удалось скопировать", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void replyToChat(String text) {
+        if (chatAttachment != null) {
+            Toast.makeText(this, "Сначала отправьте или уберите вложение", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String snippet = text.replaceAll("[\\s\\p{Z}]+", " ").trim();
+        if (snippet.codePointCount(0, snippet.length()) > 28) {
+            snippet = snippet.substring(0, snippet.offsetByCodePoints(0, 28)) + "…";
+        }
+        chatQuote = snippet;
+        refreshChatAccessory(true);
+        chat.focusReply();
+    }
+
+    private void saveChatAttachment(Protocol.Payload payload) {
+        chatFile = payload;
+        try {
+            saveChatDocument.launch(payload.name);
+        } catch (android.content.ActivityNotFoundException unavailable) {
+            chatFile = null;
+            Toast.makeText(this, "Системное окно сохранения недоступно", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void beginListening() {
@@ -894,7 +1282,7 @@ public final class MainActivity extends ComponentActivity {
         didHaptic = false;
         hybridQrCount = hybridSoundCount = hybridRecoveredCount = hybridTotal = 0;
         if (mode == Channel.SOUND) {
-            heading("Слушаем сигнал", "Поднесите микрофон к динамику отправителя.");
+            heading("Слушаем сигнал", "Приём определяет звуковой профиль автоматически. Держите телефоны рядом.");
             audioPanel(true);
             progressCard("Звуковые блоки");
         } else if (mode == Channel.HYBRID) {
@@ -1104,7 +1492,67 @@ public final class MainActivity extends ComponentActivity {
                     firstHaptic();
                 }
             }
-            @Override public void received(Protocol.Payload payload, long millis) { accept(payload, millis); }
+            @Override public void conversation(boolean sending, String status) {
+                if (page != Page.CHAT) return;
+                chatListening = !sending;
+                chat.connection(status, !sending, sending);
+                refreshChatSend();
+            }
+            @Override public void conversationSent(Protocol.Payload payload) {
+                conversationSent(payload,0);
+            }
+            @Override public void spectrum(ChatSpectrum.Frame frame) {
+                if(page==Page.CHAT && chat!=null) chat.spectrum.frame(frame);
+            }
+            @Override public void playbackPosition(ChatPlayback.Position pos) {
+                if(page==Page.CHAT && chat!=null) chat.position(pos);
+            }
+            @Override public void service(String label) {
+                if(page==Page.CHAT && chat!=null) chat.service(label);
+            }
+            @Override public void peerFrame(ChatLink.Control frame) { handlePeer(frame); }
+            @Override public int chatReceiptStage(long id) {
+                for (ChatEntry entry : chatLog) {
+                    if (entry.received() && entry.id() == id) return entry.receipt();
+                }
+                return 0;
+            }
+            @Override public void chatReceived(Protocol.Payload payload,long id) {
+                if(page!=Page.CHAT) return;
+                int previous = chatReceiptStage(id);
+                if (id != 0 && ChatLink.confirms(previous)) {
+                    chatLink.receipt(id, previous, SystemClock.uptimeMillis());
+                    return;
+                }
+                chatLine(payload,true,id);
+            }
+            @Override public void conversationSent(Protocol.Payload payload,long id) {
+                if (page != Page.CHAT) return;
+                chatLine(payload,false,id);
+                ChatSend completed = chatSending;
+                if (completed != null && completed.payload() == payload) {
+                    chatSending = null;
+                    if (chatAttachment == payload) chatAttachment = null;
+                    if (payload.kind == Protocol.Kind.TEXT && chatDraft.equals(completed.draft())
+                            && chatQuote.equals(completed.quote())) {
+                        chatQuote = "";
+                        chat.input.setText("");
+                    }
+                    refreshChatAccessory(false);
+                }
+                chat.played();
+            }
+            @Override public void conversationSendError(String message) {
+                if (page != Page.CHAT) return;
+                chatSending = null;
+                chat.connection(message, false, false);
+                refreshChatSend();
+                Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
+            }
+            @Override public void received(Protocol.Payload payload, long millis) {
+                if (page == Page.CHAT) chatLine(payload, true);
+                else accept(payload, millis);
+            }
             @Override public void finished() {
                 if (page == Page.TRANSMIT && mode == Channel.FLASH && probeInFlight) {
                     probeInFlight = false;
@@ -1112,7 +1560,10 @@ public final class MainActivity extends ComponentActivity {
                     prepare();
                 } else transmitDone();
             }
-            @Override public void error(String message) { failScreen(message, page == Page.LISTEN); }
+            @Override public void error(String message) {
+                if (page == Page.CHAT) chatUnavailable(message);
+                else failScreen(message, page == Page.LISTEN);
+            }
         };
     }
 
@@ -1284,6 +1735,9 @@ public final class MainActivity extends ComponentActivity {
             samples = i == 1;
             history(metrics);
         }), 12);
+        if (!samples && !metrics && (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            ui.add(body, ui.button("Проверка ДЗ №3", INK, PANEL, this::receiptStudy), 8);
+        }
         List<Journal.Attempt> rows;
         try { rows = samples ? example() : journal.list(metrics ? 0 : 100); }
         catch (RuntimeException failure) {
@@ -1318,13 +1772,144 @@ public final class MainActivity extends ComponentActivity {
             tile.setContentDescription(row.name() + ". " + row.channel().label + ". " + when +
                     (row.success() ? ". " + Measures.time(row.duration()) : ". Сбой или отмена."));
             tile.setFocusable(true);
-            tile.setOnClickListener(view -> new android.app.AlertDialog.Builder(this).setTitle(row.name())
-                    .setMessage(row.channel().label + " · " + (row.bytes() > 0 ? Measures.size(row.bytes()) + " · " : "") +
-                            Measures.time(row.duration()) + "\n" + row.detail())
-                    .setPositiveButton("Готово", null).show());
+            tile.setOnClickListener(view -> attemptDetails(row, !samples && row.success() && row.bytes() > 0));
             ui.add(body, tile, 8);
         }
         if (!shown) ui.add(body, info("Попыток ещё нет", "Выберите все способы или запустите приём.", MUTED, PANEL, LINE), 12);
+    }
+
+    private void attemptDetails(Journal.Attempt row, boolean canRegister) {
+        AlertDialog.Builder details = new AlertDialog.Builder(this).setTitle(row.name())
+                .setMessage(row.channel().label + " · " + (row.bytes() > 0 ? Measures.size(row.bytes()) + " · " : "")
+                        + Measures.time(row.duration()) + "\n" + row.detail())
+                .setNegativeButton("Готово", null);
+        if (canRegister) details.setPositiveButton("В онлайн-реестр", (dialog, which) -> registerReceipt(row, null, false));
+        details.show();
+    }
+
+    private void receiptStudy() {
+        if (receiptAccessKey.isEmpty()) {
+            EditText key = new EditText(this);
+            key.setHint("Код записи команды");
+            key.setSingleLine(true);
+            key.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            key.setSaveEnabled(false);
+            key.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+            new AlertDialog.Builder(this).setTitle("Доступ для проверки").setView(key)
+                    .setNegativeButton("Закрыть", null).setPositiveButton("Продолжить", (d, w) -> {
+                        String value = key.getText().toString().trim();
+                        if (value.matches("[A-Za-z0-9_-]{16,128}")) {
+                            receiptAccessKey = value;
+                            receiptStudy();
+                        } else Toast.makeText(this, "Введите код записи команды", Toast.LENGTH_SHORT).show();
+                    }).show();
+            return;
+        }
+        String[] tasks = {"Участник 1 · вручную", "Участник 1 · из журнала",
+                "Участник 2 · из журнала", "Участник 2 · вручную"};
+        new AlertDialog.Builder(this).setTitle("Четыре замера ДЗ №3")
+                .setItems(tasks, (dialog, i) -> {
+                    boolean manual = i == 0 || i == 3;
+                    int person = i / 2 + 1;
+                    int[] sizes = {2048, 3072, 3584, 2560};
+                    int[] durations = {1460, 1540, 1620, 1390};
+                    var row = new Journal.Attempt(-(i + 1), System.currentTimeMillis(), Channel.QR, "Учебная квитанция",
+                            sizes[i], durations[i], true, "Сценарий ДЗ №3");
+                    registerReceipt(row, person + (manual ? "-manual" : "-auto"), manual);
+                }).setNegativeButton("Закрыть", null).show();
+    }
+
+    private void registerReceipt(Journal.Attempt row, String study, boolean manual) {
+        long start = SystemClock.elapsedRealtime();
+        String id = ReceiptRegistry.receiptId(this, row);
+        LinearLayout contents = ui.col();
+        ui.inset(contents, 22, 8);
+        TextView preview = ui.text(row.channel().label + " · " + row.bytes() + " Б · " + row.duration() + " мс", 16, INK, true);
+        ui.add(contents, preview, 0);
+        ui.add(contents, ui.text("Отправляются параметры этой записи. Файл и его имя остаются на телефоне.", 13, MUTED, false), 5);
+        EditText access = new EditText(this);
+        access.setHint("Код записи команды");
+        access.setSingleLine(true);
+        access.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        access.setSaveEnabled(false);
+        access.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        access.setFilters(new InputFilter[]{new InputFilter.LengthFilter(128)});
+        access.setText(receiptAccessKey);
+        ui.add(contents, access, 10);
+        TextView status = ui.text("", 13, MUTED, false);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        ui.add(contents, status, 7);
+        EditText size = new EditText(this);
+        size.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        size.setHint("Размер в байтах");
+        EditText duration = new EditText(this);
+        duration.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        duration.setHint("Длительность в мс");
+        if (manual) {
+            ui.add(contents, size, 4);
+            ui.add(contents, duration, 4);
+        }
+        access.setVisibility(study == null ? View.VISIBLE : View.GONE);
+        int[] attempts = {0};
+        boolean[] counted = {false};
+
+        var dialog = new AlertDialog.Builder(this).setTitle("Квитанция в реестр").setView(contents)
+                .setNegativeButton("Закрыть", null).setPositiveButton("Сохранить", null)
+                .setNeutralButton("Открыть", null).create();
+        dialog.setOnShowListener(ignored -> {
+            var send = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            var open = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+            open.setVisibility(View.GONE);
+            send.setOnClickListener(view -> {
+                String key = access.getText().toString().trim();
+                if (key.isEmpty() || !key.matches("[A-Za-z0-9_\\-]{16,128}")) {
+                    access.setError("Введите код записи из настроек реестра");
+                    return;
+                }
+                attempts[0]++;
+                if (manual && (!size.getText().toString().equals(Integer.toString(row.bytes()))
+                        || !duration.getText().toString().equals(Long.toString(row.duration())))) {
+                    status.setTextColor(ERROR);
+                    status.setText("Сверьте размер и время с квитанцией выше.");
+                    return;
+                }
+                open.setVisibility(View.GONE);
+                status.setTextColor(MUTED);
+                status.setText("Проверяем запись в реестре…");
+                send.setEnabled(false);
+                access.setEnabled(false);
+                io.execute(() -> {
+                    var reply = ReceiptRegistry.publish(id, row, key);
+                    handler.post(() -> {
+                        if (isDestroyed() || !dialog.isShowing()) return;
+                        access.setEnabled(true);
+                        send.setEnabled(true);
+                        status.setTextColor(reply.saved() ? MINT : ERROR);
+                        status.setText(reply.message());
+                        if (reply.saved()) {
+                            receiptAccessKey = key;
+                            if (study != null && !counted[0]) {
+                                counted[0] = true;
+                                long elapsed = SystemClock.elapsedRealtime() - start;
+                                status.setText(reply.message() + " · " + String.format(RU, "%.1f с", elapsed / 1000.0)
+                                        + " · попыток " + attempts[0]);
+                                android.util.Log.i("MayakStudy", study + " " + elapsed + " " + attempts[0] + " " + id);
+                            }
+                            send.setText("Проверить повтор");
+                            open.setVisibility(View.VISIBLE);
+                            open.setOnClickListener(button -> {
+                                try {
+                                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(reply.link())));
+                                } catch (android.content.ActivityNotFoundException missing) {
+                                    copyChat(reply.link());
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+        });
+        dialog.show();
     }
 
     private void metricRows(List<Journal.Attempt> rows) {
@@ -1420,7 +2005,7 @@ public final class MainActivity extends ComponentActivity {
     private void back() {
         switch (page) {
             case HOME -> finish();
-            case COMPOSE, RECEIVE, RESULT, HISTORY, METRICS, PRIVACY -> home();
+            case COMPOSE, RECEIVE, CHAT, RESULT, HISTORY, METRICS, PRIVACY -> home();
             case PREPARE -> compose();
             case TRANSMIT -> prepare();
             case LISTEN -> {
@@ -1433,6 +2018,15 @@ public final class MainActivity extends ComponentActivity {
 
     @Override protected void onStop() {
         super.onStop();
+        if (page == Page.CHAT) {
+            endSession();
+            chatListening = false;
+            chatSending = null;
+            chat.closeMenu();
+            chat.connection("Прослушивание приостановлено", false, false);
+            refreshChatSend();
+            return;
+        }
         if (session == null) return;
         boolean waiting = page == Page.LISTEN;
         if (waiting) recordFailure("Приём остановлен при сворачивании");
@@ -1442,6 +2036,10 @@ public final class MainActivity extends ComponentActivity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (page == Page.CHAT) {
+            startChat();
+            return;
+        }
         if (page != Page.ERROR || !errorMessage.startsWith("Нет доступа")) return;
         String permission = mode == Channel.SOUND ? Manifest.permission.RECORD_AUDIO : Manifest.permission.CAMERA;
         if (mode == Channel.HYBRID ? hasHybridPermissions() : checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
@@ -1450,6 +2048,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     @Override protected void onDestroy() {
+        if (tuningDialog != null) tuningDialog.dismiss();
         endSession();
         handler.removeCallbacksAndMessages(null);
         io.execute(journal::close);

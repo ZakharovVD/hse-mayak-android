@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="chat_message_input" type="id" />
+    <item name="chat_send" type="id" />
+    <item name="chat_spectrum" type="id" />
+    <item name="chat_transfer_status" type="id" />
+    <item name="chat_transfer_progress" type="id" />
+    <item name="chat_attach" type="id" />
+    <item name="chat_latest" type="id" />
+    <item name="chat_draft_accessory" type="id" />
+    <item name="chat_remove_accessory" type="id" />
+    <item name="chat_conversation_scroll" type="id" />
+</resources>

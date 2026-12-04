@@ -14,18 +14,28 @@ import java.util.Locale;
 
 final class Documents {
     static Protocol.Payload read(ContentResolver resolver, Uri uri) throws IOException {
+        return read(resolver, uri, Protocol.MAX_FILE, "Размер файла превышает 64 КиБ.");
+    }
+
+    static Protocol.Payload readSoundAttachment(ContentResolver resolver, Uri uri) throws IOException {
+        return read(resolver, uri, Protocol.MAX_SOUND,
+                "Для звукового чата выберите файл до " + Protocol.MAX_SOUND + " байт.");
+    }
+
+    private static Protocol.Payload read(ContentResolver resolver, Uri uri, int limit, String tooLarge)
+            throws IOException {
         String name = "файл";
         try (Cursor cursor = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) name = cursor.getString(0);
         }
         try (InputStream input = resolver.openInputStream(uri)) {
             if (input == null) throw new IOException("Файл недоступен");
-            byte[] buffer = new byte[4096];
+            byte[] buffer = new byte[Math.min(4096, limit + 1)];
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             int count;
             while ((count = input.read(buffer)) != -1) {
-                if (bytes.size() + count > Protocol.MAX_FILE) {
-                    throw new IllegalArgumentException("Размер файла превышает 64 КиБ.");
+                if (bytes.size() + count > limit) {
+                    throw new IllegalArgumentException(tooLarge);
                 }
                 bytes.write(buffer, 0, count);
             }

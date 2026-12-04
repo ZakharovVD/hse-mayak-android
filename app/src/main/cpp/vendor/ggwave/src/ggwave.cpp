@@ -7,6 +7,7 @@
 #include "fft.h"
 #include "reed-solomon/rs.hpp"
 
+#include <algorithm>
 #include <math.h>
 #include <stdio.h>
 //#include <random>
@@ -36,6 +37,7 @@
 namespace {
 
 FILE * g_fptr = stderr;
+constexpr int monoBackgroundWindows = 15;
 GGWave * g_instances[GGWAVE_MAX_INSTANCES];
 
 double linear_interp(double first_number, double second_number, double fraction) {
@@ -500,6 +502,19 @@ bool GGWave::prepare(const Parameters & parameters, bool allocate) {
     m_needResampling       = m_sampleRateInp != m_sampleRate || m_sampleRateOut != m_sampleRate;
     m_txOnlyTones          = parameters.operatingMode & GGWAVE_OPERATING_MODE_TX_ONLY_TONES;
     m_isDSSEnabled         = parameters.operatingMode & GGWAVE_OPERATING_MODE_USE_DSS;
+    m_rx.monoBandStart = -1;
+    if (parameters.operatingMode & GGWAVE_OPERATING_MODE_MONO_BAND_RX) {
+        if (!m_isRxEnabled || !m_isFixedPayloadLength) return false;
+        const auto & protocols = Protocols::rx();
+        for (int i = 0; i < protocols.size(); ++i) {
+            const auto & protocol = protocols[i];
+            if (!protocol.enabled) continue;
+            if (m_rx.monoBandStart >= 0 || protocol.extra != 2 || protocol.bytesPerTx != 1 ||
+                protocol.freqStart < 1 || protocol.freqStart + 16 >= m_samplesPerFrame / 2) return false;
+            m_rx.monoBandStart = protocol.freqStart;
+        }
+        if (m_rx.monoBandStart < 0) return false;
+    }
 
     if (m_sampleSizeInp == 0) {
         ggprintf("Invalid or unsupported capture sample format: %d\n", (int) parameters.sampleFormatInp);
@@ -608,7 +623,9 @@ bool GGWave::alloc(void * p, int & n) {
                 return false;
             }
 
-            ::ggalloc(m_rx.spectrumHistoryFixed, totalTxs*maxFramesPerTx(Protocols::rx(), false), m_samplesPerFrame, p, n);
+            const bool mono = m_rx.monoBandStart >= 0;
+            ::ggalloc(m_rx.spectrumHistoryFixed, totalTxs*maxFramesPerTx(Protocols::rx(), false), mono ? 2 : m_samplesPerFrame, p, n);
+            if (mono) ::ggalloc(m_rx.monoBackground, monoBackgroundWindows, 18, p, n);
             ::ggalloc(m_rx.detectedBins,         2*totalLength, p, n);
             ::ggalloc(m_rx.detectedTones,        2*16*maxBytesPerTx(Protocols::rx()), p, n);
         } else {
@@ -759,6 +776,12 @@ bool GGWave::init(int dataSize, const char * dataBuffer, TxProtocolId protocolId
         m_rx.data.zero();
 
         m_rx.spectrumHistoryFixed.zero();
+        if (m_rx.monoBandStart >= 0) {
+            m_rx.monoBackground.zero();
+            memset(m_rx.recentToneScores, 0, sizeof(m_rx.recentToneScores));
+            m_rx.nextToneScores = 0;
+            m_rx.backgroundIndex = 0;
+        }
     }
 
     return true;
@@ -1893,20 +1916,36 @@ void GGWave::decode_fixed() {
         }
     }
 
-    // original, floating-point version
-    //m_rx.spectrumHistoryFixed[m_rx.historyIdFixed].copy(m_rx.spectrum);
-
-    // float -> uint8_t
-    amax = 255.0f/(amax == 0.0f ? 1.0f : amax);
-    for (int i = 0; i < m_samplesPerFrame; ++i) {
-        m_rx.spectrumHistoryFixed[m_rx.historyIdFixed][i] = GG_MIN(255.0f, GG_MAX(0.0f, (float) round(m_rx.spectrum[i]*amax)));
+    auto history = m_rx.spectrumHistoryFixed[m_rx.historyIdFixed];
+    if (m_rx.monoBandStart >= 0) {
+        // At 48 kHz the previous 15 windows span 320 ms. A data tone usually
+        // occupies its bin for 64 ms. The median tolerates occasional reinforcement
+        // and cancellation when the data and a continuous interferer share a bin.
+        float best = -1, bestCombined = -1;
+        for (int bin = 0; bin < 18; ++bin) {
+            // Include one guard on each side so a shifted edge tone can still vote.
+            float amplitude = sqrtf(m_rx.spectrum[m_rx.monoBandStart - 1 + bin]);
+            float window[monoBackgroundWindows];
+            for (int t = 0; t < monoBackgroundWindows; ++t) window[t] = m_rx.monoBackground[t][bin];
+            auto median = window + monoBackgroundWindows / 2;
+            std::nth_element(window, median, window + monoBackgroundWindows);
+            m_rx.monoBackground[m_rx.backgroundIndex][bin] = amplitude;
+            float score = fabsf(amplitude - *median);
+            if (score >= best) { best = score; history[0] = (bin + 15) % 16; }
+            // A weak tone may be second in all three FFT windows and still
+            // have the strongest accumulated evidence across the whole symbol.
+            float combined = score + m_rx.recentToneScores[0][bin] + m_rx.recentToneScores[1][bin];
+            if (combined >= bestCombined) { bestCombined = combined; history[1] = (bin + 15) % 16; }
+            m_rx.recentToneScores[m_rx.nextToneScores][bin] = score;
+        }
+        m_rx.nextToneScores ^= 1;
+        m_rx.backgroundIndex = (m_rx.backgroundIndex + 1) % m_rx.monoBackground.size();
+    } else {
+        amax = 255.0f/(amax == 0.0f ? 1.0f : amax);
+        for (int i = 0; i < m_samplesPerFrame; ++i) {
+            history[i] = GG_MIN(255.0f, GG_MAX(0.0f, (float) round(m_rx.spectrum[i]*amax)));
+        }
     }
-
-    // float -> uint16_t
-    //amax = 65535.0f/(amax == 0.0f ? 1.0f : amax);
-    //for (int i = 0; i < m_samplesPerFrame; ++i) {
-    //    m_rx.spectrumHistoryFixed[m_rx.historyIdFixed][i] = GG_MIN(65535.0f, GG_MAX(0.0f, (float) round(m_rx.spectrum[i]*amax)));
-    //}
 
     if (++m_rx.historyIdFixed >= (int) m_rx.spectrumHistoryFixed.size()) {
         m_rx.historyIdFixed = 0;
@@ -1954,6 +1993,14 @@ void GGWave::decode_fixed() {
                 }
 
                 for (int j = 0; j < protocol.bytesPerTx; ++j) {
+                    if (m_rx.monoBandStart >= 0) {
+                        const int tone = m_rx.spectrumHistoryFixed[historyId][0];
+                        m_rx.detectedTones[(k % 2) * 16 + tone]++;
+                        if (protocol.framesPerTx == 3 && i == 2) {
+                            m_rx.detectedBins[k] = m_rx.spectrumHistoryFixed[historyId][1];
+                        }
+                        continue;
+                    }
                     int f0bin = 0;
                     auto f0max = m_rx.spectrumHistoryFixed[historyId][binStart + 2*j*binDelta];
 
@@ -1997,11 +2044,13 @@ void GGWave::decode_fixed() {
                 txNeeded += 2;
                 for (int b = 0; b < 16; ++b) {
                     if (m_rx.detectedTones[(2*j + 0)*16 + b] > protocol.framesPerTx/2) {
-                        m_rx.detectedBins[2*((k/protocol.extra)*protocol.bytesPerTx + j) + 0] = b;
+                        if (m_rx.monoBandStart < 0 || protocol.framesPerTx != 3)
+                            m_rx.detectedBins[2*((k/protocol.extra)*protocol.bytesPerTx + j) + 0] = b;
                         txDetected++;
                     }
                     if (m_rx.detectedTones[(2*j + 1)*16 + b] > protocol.framesPerTx/2) {
-                        m_rx.detectedBins[2*((k/protocol.extra)*protocol.bytesPerTx + j) + 1] = b;
+                        if (m_rx.monoBandStart < 0 || protocol.framesPerTx != 3)
+                            m_rx.detectedBins[2*((k/protocol.extra)*protocol.bytesPerTx + j) + 1] = b;
                         txDetected++;
                     }
                 }
@@ -2018,11 +2067,17 @@ void GGWave::decode_fixed() {
         if (detectedSignal) {
             RS::ReedSolomon rsData(m_payloadLength, getECCBytesForLength(m_payloadLength), m_workRSData.data());
 
-            for (int j = 0; j < totalLength; ++j) {
-                m_dataEncoded[j] = (m_rx.detectedBins[2*j + 1] << 4) + m_rx.detectedBins[2*j + 0];
-            }
-
-            if (rsData.Decode(m_dataEncoded.data(), m_rx.data.data()) == 0) {
+            // A common frequency shift can move the entire mono alphabet one FFT bin.
+            // Try the nominal grid first. The sender's parity checks each hypothesis.
+            const int offsets[] = {0, 1, -1};
+            const int attempts = m_rx.monoBandStart >= 0 ? 3 : 1;
+            for (int attempt = 0; attempt < attempts; ++attempt) {
+                for (int j = 0; j < totalLength; ++j) {
+                    int low = (m_rx.detectedBins[2*j] + offsets[attempt] + 16) % 16;
+                    int high = (m_rx.detectedBins[2*j + 1] + offsets[attempt] + 16) % 16;
+                    m_dataEncoded[j] = (high << 4) + low;
+                }
+                if (rsData.Decode(m_dataEncoded.data(), m_rx.data.data()) != 0) continue;
                 if (m_isDSSEnabled) {
                     for (int i = 0; i < m_payloadLength; ++i) {
                         m_rx.data[i] = m_rx.data[i] ^ getDSSMagic(i);
@@ -2037,6 +2092,7 @@ void GGWave::decode_fixed() {
                 m_rx.dataLength = m_payloadLength;
                 m_rx.protocol = protocol;
                 m_rx.protocolId = RxProtocolId(protocolId);
+                break;
             }
         }
 

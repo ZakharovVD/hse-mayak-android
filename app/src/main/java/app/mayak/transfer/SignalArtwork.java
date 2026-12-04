@@ -12,7 +12,10 @@ import android.util.TypedValue;
 import android.view.View;
 
 final class SignalArtwork {
-    enum Mark { BEACON, QR, SOUND, FLASH, HYBRID, FILE, SEND, RECEIVE, HOME, HISTORY, METRICS, CHECK, BACK, NEXT, ERROR }
+    enum Mark {
+        BEACON, QR, SOUND, FLASH, HYBRID, FILE, SEND, RECEIVE, HOME, HISTORY, METRICS,
+        CHECK, BACK, NEXT, ERROR, ATTACH, UP, DOWN, CLOSE, COPY, REPLY, TUNE
+    }
 
     static Mark mark(Channel channel) {
         return switch (channel) {
@@ -114,6 +117,48 @@ final class SignalArtwork {
                 case CHECK -> line(c, 5, 12, 10, 17, 19, 7);
                 case BACK -> line(c, 14.5f, 6, 8.5f, 12, 14.5f, 18);
                 case NEXT -> line(c, 9.5f, 6, 15.5f, 12, 9.5f, 18);
+                case ATTACH -> {
+                    path.rewind();
+                    path.moveTo(16.5f, 9);
+                    path.lineTo(9.5f, 16);
+                    path.cubicTo(7.5f, 18, 4.75f, 15.25f, 6.75f, 13.25f);
+                    path.lineTo(15, 5);
+                    path.cubicTo(18.8f, 1.2f, 23, 6.2f, 19.5f, 9.8f);
+                    path.lineTo(10.75f, 18.55f);
+                    path.cubicTo(5.5f, 23.8f, 0, 18, 4.3f, 13.6f);
+                    path.lineTo(11.8f, 6.1f);
+                    c.drawPath(path, paint);
+                }
+                case UP -> {
+                    line(c, 12, 19, 12, 5);
+                    line(c, 6.5f, 10.5f, 12, 5, 17.5f, 10.5f);
+                }
+                case DOWN -> {
+                    line(c, 12, 5, 12, 19);
+                    line(c, 6.5f, 13.5f, 12, 19, 17.5f, 13.5f);
+                }
+                case TUNE -> {
+                    line(c, 3, 7, 7, 7); line(c, 13, 7, 21, 7);
+                    line(c, 3, 17, 12, 17); line(c, 18, 17, 21, 17);
+                    c.drawCircle(10, 7, 3, paint);
+                    c.drawCircle(15, 17, 3, paint);
+                }
+                case CLOSE -> {
+                    line(c, 6, 6, 18, 18);
+                    line(c, 18, 6, 6, 18);
+                }
+                case COPY -> {
+                    c.drawRoundRect(8, 8, 20, 20, 2, 2, paint);
+                    line(c, 16, 4, 6, 4, 4, 6, 4, 16);
+                }
+                case REPLY -> {
+                    line(c, 10, 5, 4, 11, 10, 17);
+                    path.rewind();
+                    path.moveTo(4, 11);
+                    path.lineTo(14, 11);
+                    path.quadTo(20, 11, 20, 18);
+                    c.drawPath(path, paint);
+                }
                 case ERROR -> {
                     line(c, 12, 5, 12, 14);
                     paint.setStyle(Paint.Style.FILL);

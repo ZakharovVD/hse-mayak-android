@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.BitSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.zip.CRC32;
 
@@ -18,6 +19,9 @@ final class Protocol {
     static final int MAX_SOUND = 256;
     static final int QR_CHUNK = 416;
     static final int AUDIO_CHUNK = 80;
+    static final int SHORT_TEXT_LIMIT = 16; // UTF-8 bytes
+    static final int SHORT_PACKET = 4 + 8 + 1 + SHORT_TEXT_LIMIT + 4;
+    private static final int SHORT_MAGIC = 0x4d595331; // MYS1
     private static final int NAME_LIMIT = 144;
     private static final int FRAME_HEADER = 16;
     private static final int MAX_FRAMES = 160;
@@ -114,12 +118,15 @@ final class Protocol {
     }
 
     static List<byte[]> frames(Payload payload, int chunkSize) {
+        return frames(payload, chunkSize, RANDOM.nextLong());
+    }
+
+    private static List<byte[]> frames(Payload payload, int chunkSize, long session) {
         if (chunkSize != QR_CHUNK && chunkSize != AUDIO_CHUNK) throw new IllegalArgumentException("Размер блока");
         if (chunkSize == AUDIO_CHUNK && payload.bytes.length > MAX_SOUND) {
             throw new IllegalArgumentException("Для звука доступно до 256 Б");
         }
         byte[] message = pack(payload);
-        long session = RANDOM.nextLong();
         int count = (message.length + chunkSize - 1) / chunkSize;
         List<byte[]> frames = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
@@ -127,6 +134,37 @@ final class Protocol {
             frames.add(frame(FRAME_MAGIC, session, i, count, message, i * chunkSize, length));
         }
         return frames;
+    }
+
+    static List<byte[]> soundFrames(Payload payload, boolean shortText) {
+        return soundFrames(payload, shortText, RANDOM.nextLong());
+    }
+
+    static List<byte[]> soundFrames(Payload payload, boolean shortText, long session) {
+        if (!shortText || payload.kind != Kind.TEXT || payload.bytes.length > SHORT_TEXT_LIMIT) {
+            return frames(payload, AUDIO_CHUNK, session);
+        }
+        ByteBuffer packet = ByteBuffer.allocate(SHORT_PACKET);
+        packet.putInt(SHORT_MAGIC).putLong(session).put((byte) payload.bytes.length).put(payload.bytes);
+        packet.putInt(SHORT_PACKET - 4, crc(packet.array(), SHORT_PACKET - 4));
+        return java.util.Collections.singletonList(packet.array());
+    }
+
+    static boolean isShortSoundPacket(byte[] packet) {
+        return packet != null && packet.length == SHORT_PACKET && ByteBuffer.wrap(packet).getInt() == SHORT_MAGIC;
+    }
+
+    // Feed the ordinary assembly and duplicate filter with the original sender's session id.
+    static byte[] expandSoundPacket(byte[] packet) {
+        if (!isShortSoundPacket(packet)) return packet;
+        ByteBuffer header = ByteBuffer.wrap(packet);
+        long session = header.getLong(4);
+        int size = Byte.toUnsignedInt(header.get(12));
+        if (size < 1 || size > SHORT_TEXT_LIMIT || header.getInt(SHORT_PACKET - 4) != crc(packet, SHORT_PACKET - 4)) {
+            return null;
+        }
+        byte[] packed = pack(new Payload(Kind.TEXT, "", Arrays.copyOfRange(packet, 13, 13 + size)));
+        return frame(FRAME_MAGIC, session, 0, 1, packed, 0, packed.length);
     }
 
     static String qrText(byte[] frame) {
@@ -176,6 +214,22 @@ final class Protocol {
         return (int) crc.getValue();
     }
 
+    private record DataHeader(long session, int index, int count, int end) {}
+
+    private static DataHeader readDataHeader(byte[] bytes, int chunkSize, int payloadLimit) {
+        if (bytes == null || bytes.length <= FRAME_HEADER + 4 || bytes.length > FRAME_HEADER + chunkSize + 4) return null;
+        int end = bytes.length - 4;
+        ByteBuffer frame = ByteBuffer.wrap(bytes);
+        if (frame.getInt(end) != crc(bytes, end) || frame.getInt() != FRAME_MAGIC) return null;
+        long session = frame.getLong();
+        int index = Short.toUnsignedInt(frame.getShort());
+        int count = Short.toUnsignedInt(frame.getShort());
+        int maxCount = Math.min(MAX_FRAMES, (payloadLimit + 11 + NAME_LIMIT + HASH + chunkSize - 1) / chunkSize);
+        if (count < 1 || count > maxCount || index >= count ||
+                (index < count - 1 && end - FRAME_HEADER != chunkSize)) return null;
+        return new DataHeader(session, index, count, end);
+    }
+
     static final class Assembly {
         private final int chunkSize;
         private final int payloadLimit;
@@ -192,30 +246,98 @@ final class Protocol {
         int total() { return pieces == null ? 0 : pieces.length; }
 
         Payload accept(byte[] bytes) {
-            if (bytes == null || bytes.length <= FRAME_HEADER + 4 || bytes.length > FRAME_HEADER + chunkSize + 4) return null;
-            int crcIndex = bytes.length - 4;
-            ByteBuffer frame = ByteBuffer.wrap(bytes);
-            if (frame.getInt(crcIndex) != crc(bytes, crcIndex) || frame.getInt() != FRAME_MAGIC) return null;
-            long candidate = frame.getLong();
-            int index = Short.toUnsignedInt(frame.getShort());
-            int count = Short.toUnsignedInt(frame.getShort());
-            int length = crcIndex - FRAME_HEADER;
-            int maxCount = Math.min(MAX_FRAMES, (payloadLimit + 11 + NAME_LIMIT + HASH + chunkSize - 1) / chunkSize);
-            if (count < 1 || count > maxCount || index >= count || (index < count - 1 && length != chunkSize)) return null;
+            DataHeader header = readDataHeader(bytes, chunkSize, payloadLimit);
+            return header == null ? null : accept(bytes, header);
+        }
+
+        private Payload accept(byte[] bytes, DataHeader header) {
             if (pieces == null) {
-                session = candidate;
-                pieces = new byte[count][];
+                session = header.session();
+                pieces = new byte[header.count()][];
             }
-            if (candidate != session || count != pieces.length || pieces[index] != null) return null;
-            pieces[index] = Arrays.copyOfRange(bytes, FRAME_HEADER, crcIndex);
+            if (header.session() != session || header.count() != pieces.length || pieces[header.index()] != null) return null;
+            pieces[header.index()] = Arrays.copyOfRange(bytes, FRAME_HEADER, header.end());
             accepted++;
             if (accepted < pieces.length) return null;
 
-            ByteArrayOutputStream collected = new ByteArrayOutputStream(count * chunkSize);
+            ByteArrayOutputStream collected = new ByteArrayOutputStream(pieces.length * chunkSize);
             for (byte[] part : pieces) collected.write(part, 0, part.length);
             Payload payload = unpack(collected.toByteArray());
             if (payload.bytes.length > payloadLimit) throw invalidData();
             return payload;
+        }
+    }
+
+    static final class SoundInbox {
+        interface DeliveryObserver {
+            void observed(long session, boolean repeat);
+        }
+        private static final int MAX_PENDING = 8;
+        private static final int MAX_RECENT = 64;
+        private static final long INCOMPLETE_MS = 120_000;
+        private static final long REPEAT_MS = 240_000;
+        // Evict the session that last made progress furthest in the past.
+        // Reading an already stored frame must not refresh its position.
+        private final LinkedHashMap<Long, Pending> pending = new LinkedHashMap<>();
+        private final LinkedHashMap<Long, Long> delivered = new LinkedHashMap<>();
+        private final DeliveryObserver observer;
+        private final long repeatWindow;
+
+        SoundInbox() { this(null); }
+        SoundInbox(DeliveryObserver observer) { this(observer, REPEAT_MS); }
+        SoundInbox(DeliveryObserver observer, long repeatWindow) {
+            this.observer = observer;
+            this.repeatWindow = repeatWindow;
+        }
+
+        boolean wasDelivered(long id, long nowMillis) {
+            Long timestamp = delivered.get(id);
+            return timestamp != null && nowMillis - timestamp < repeatWindow;
+        }
+
+        private static final class Pending {
+            final Assembly assembly = new Assembly(AUDIO_CHUNK, MAX_SOUND);
+            long updatedAt;
+            Pending(long time) { updatedAt = time; }
+        }
+
+        Payload accept(byte[] packet, long nowMillis) {
+            return accept(packet, nowMillis, null);
+        }
+
+        Payload accept(byte[] packet, long nowMillis, java.util.function.BiConsumer<Integer, Integer> progress) {
+            DataHeader header = readDataHeader(packet, AUDIO_CHUNK, MAX_SOUND);
+            if (header == null) return null;
+            pending.values().removeIf(entry -> nowMillis - entry.updatedAt >= INCOMPLETE_MS);
+            delivered.values().removeIf(time -> nowMillis - time >= repeatWindow);
+            long session = header.session();
+            if (delivered.containsKey(session)) {
+                if (observer != null) observer.observed(session, true);
+                return null;
+            }
+            Pending message = pending.get(session);
+            if (message == null) message = new Pending(nowMillis);
+            int previous = message.assembly.received();
+            try {
+                Payload payload = message.assembly.accept(packet, header);
+                int accepted = message.assembly.received();
+                if (payload != null) {
+                    pending.remove(session);
+                    if (delivered.size() == MAX_RECENT) delivered.remove(delivered.keySet().iterator().next());
+                    delivered.put(session, nowMillis);
+                    if (observer != null) observer.observed(session, false);
+                } else if (accepted > previous) {
+                    message.updatedAt = nowMillis;
+                    pending.remove(session);
+                    if (pending.size() == MAX_PENDING) pending.remove(pending.keySet().iterator().next());
+                    pending.put(session, message);
+                }
+                if (progress != null && accepted > previous) progress.accept(accepted, header.count());
+                return payload;
+            } catch (IllegalArgumentException damaged) {
+                pending.remove(session);
+                return null;
+            }
         }
     }
 

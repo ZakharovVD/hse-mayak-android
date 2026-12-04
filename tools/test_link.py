@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import hashlib
 import json
+import os
 import queue
 import secrets
 import statistics
@@ -16,11 +18,12 @@ import time
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
+from chat_trials import CHAT_CASES, HIGH_CASES, MIXED_CHAT_CASES, ULTRA_CASES, turns, verify_turn
 
 
-PACKAGE = "app.mayak.transfer"
+PACKAGE = "app.mayak.transfer.linkqa" if os.environ.get("MAYAK_LINK_QA") == "1" else "app.mayak.transfer"
 RUNNER = f"{PACKAGE}.test/androidx.test.runner.AndroidJUnitRunner"
-TEST = f"{PACKAGE}.PhysicalLinkTest#link"
+TEST = "app.mayak.transfer.PhysicalLinkTest#link"
 EVENT_PREFIX = "INSTRUMENTATION_STATUS: mayak="
 ROOT = Path(__file__).resolve().parents[1]
 SEED_LIMIT = 1_000_000_000
@@ -46,11 +49,17 @@ class Case:
     profile: int = 1
     quiet: int = 0
     drop_qr_group: int | None = None
+    sound_profile: str | None = None
+    short_format: bool | None = None
 
     def payload(self, seed: int) -> bytes:
+        if self.kind == "CHAT":
+            return b"".join(base64.b64decode(step["data"]) for step in turns(self.name, seed))
         if self.kind == "CODE":
             return bytes([self.value])
         if self.kind == "TEXT":
+            if self.short_format is not None:
+                return "Привет".encode("utf-8")
             return f"Маяк {seed} • Привет 🌍\n".encode("utf-8")
         return bytes((seed + i * 31 + (i >> 8) * 17) % 256 for i in range(self.value))
 
@@ -67,6 +76,11 @@ CASES = (
     Case("sound-quiet", "SOUND", "CODE", 0xA5, 20, quiet=5),
     Case("sound-a5", "SOUND", "CODE", 0xA5, 30, 0),
     Case("sound-unicode", "SOUND", "TEXT", 0, 35, 0),
+    Case("sound-profile-fast", "SOUND", "TEXT", 0, 90, 2, sound_profile="FAST"),
+    Case("sound-profile-robust", "SOUND", "TEXT", 0, 90, 2, sound_profile="ROBUST"),
+    Case("sound-profile-quiet", "SOUND", "TEXT", 0, 120, 2, sound_profile="QUIET"),
+    Case("quiet-text-legacy", "SOUND", "TEXT", 0, 45, 2, sound_profile="QUIET", short_format=False),
+    Case("quiet-text-short", "SOUND", "TEXT", 0, 45, 2, sound_profile="QUIET", short_format=True),
     Case("sound-binary-1", "SOUND", "FILE", 1, 30),
     Case("sound-binary-64", "SOUND", "FILE", 64, 40),
     Case("sound-binary-256", "SOUND", "FILE", 256, 45),
@@ -86,6 +100,7 @@ CASES = (
     Case("hybrid-binary-4096", "HYBRID", "FILE", 4096, 55),
     Case("hybrid-binary-4096-qr-loss", "HYBRID", "FILE", 4096, 75, 2, drop_qr_group=0),
     Case("hybrid-binary-65536", "HYBRID", "FILE", 65536, 135, 2),
+    *(Case(name, "SOUND", "CHAT", 0, 180, 2) for name in CHAT_CASES),
 )
 
 COMPARISON_CASES = frozenset(("qr-binary-4096", "hybrid-binary-4096", "hybrid-binary-4096-qr-loss"))
@@ -145,6 +160,16 @@ def command(serial: str, role: str, case: Case, token: str, seed: int) -> list[s
                  "seconds": case.seconds, "quiet": case.quiet}
     if role == "tx" and case.drop_qr_group is not None:
         arguments["drop_qr_group"] = case.drop_qr_group
+    if role == "tx" and case.sound_profile is not None:
+        arguments["sound_profile"] = case.sound_profile
+    if case.short_format is not None:
+        arguments["short_fixture"] = 1
+        if role == "tx":
+            arguments["short_format"] = int(case.short_format)
+    if case.kind == "CHAT":
+        arguments["class"] = "app.mayak.transfer.PhysicalChatTest#exchange"
+        script = json.dumps(turns(case.name, seed), separators=(",", ":")).encode("utf-8")
+        arguments["script"] = base64.urlsafe_b64encode(script).decode("ascii")
     return ["adb", "-s", serial, "shell", "am", "instrument", "-w", "-r",
             *(item for pair in arguments.items() for item in ("-e", pair[0], str(pair[1]))), RUNNER]
 
@@ -221,6 +246,8 @@ class TrialEvents:
         name = message.get("event")
         if "token" in message and message["token"] != self.token:
             raise RunError(f"{role}: событие чужого прогона")
+        if isinstance(name, str) and name.startswith("step_") and (role, name) in self.seen:
+            raise RunError(f"{role}: повторное подтверждение {name}")
         self.seen[role, name] = message
         if name == "failure":
             raise RunError(f"{role}: {message.get('message')}")
@@ -231,7 +258,11 @@ class TrialEvents:
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             # Some Android builds buffer the instrumentation output until the test exits.
-            if (device.role, "ready") in self.seen or device.ready():
+            if (device.role, "ready") in self.seen:
+                return
+            if (device.role, "exit") in self.seen:
+                raise RunError(f"{device.role}: тест завершился до готовности")
+            if device.ready():
                 return
             try:
                 self.receive_event(seconds=min(0.3, max(0, deadline - time.monotonic())))
@@ -242,6 +273,8 @@ class TrialEvents:
     def wait_for(self, role: str, event: str, seconds: float) -> dict:
         deadline = time.monotonic() + seconds
         while (role, event) not in self.seen:
+            if (role, "exit") in self.seen:
+                raise RunError(f"{role}: тест завершился без события {event}")
             try:
                 self.receive_event(seconds=max(0, deadline - time.monotonic()))
             except queue.Empty as error:
@@ -295,6 +328,10 @@ def run_case(case: Case, attempt: int, sender: Device, receiver: Device, folder:
               "phase": "receiver_ready", "status": "failed"}
     if case.drop_qr_group is not None:
         report["drop_qr_group"] = case.drop_qr_group
+    if case.sound_profile is not None:
+        report["sound_profile"] = case.sound_profile
+    if case.short_format is not None:
+        report["short_format"] = case.short_format
     try:
         destination = Instrument(receiver, "rx", case, token, seed, events.mailbox, folder)
         processes.append(destination)
@@ -310,13 +347,27 @@ def run_case(case: Case, attempt: int, sender: Device, receiver: Device, folder:
             processes.append(source)
             events.wait_ready(source, min(40, case.seconds))
             report["phase"] = "receive"
-            observed = events.wait_for("rx", "received", case.seconds + 6)
-            report["phase"] = "sender_finish"
-            if case.channel != "FLASH":
-                source.acknowledge()
-            sent = events.wait_for("tx", "sent", 8)
-            events.wait_for("tx", "signal", 4)
-            verify_transfer(observed, sent, case, payload)
+            if case.kind == "CHAT":
+                report["turns"] = []
+                for index, spec in enumerate(turns(case.name, seed)):
+                    report["phase"] = spec["label"]
+                    for role in ("rx", "tx"):
+                        events.wait_for(role, f"step_{index}", case.seconds + 6)
+                    try:
+                        report["turns"].append(verify_turn(spec, events.seen, index))
+                    except ValueError as invalid:
+                        raise RunError(str(invalid)) from invalid
+                for role in ("rx", "tx"):
+                    events.wait_for(role, "dialog_done", 12)
+                observed = {"ms": sum(t["received_ms"] for t in report["turns"]), "bytes": len(payload)}
+            else:
+                observed = events.wait_for("rx", "received", case.seconds + 6)
+                report["phase"] = "sender_finish"
+                if case.channel != "FLASH":
+                    source.acknowledge()
+                sent = events.wait_for("tx", "sent", 8)
+                events.wait_for("tx", "signal", 4)
+                verify_transfer(observed, sent, case, payload)
             events.wait_for("tx", "exit", 8)
         events.wait_for("rx", "exit", 8)
         report.update(status="passed", phase="complete", rx_ms=observed.get("ms"),
@@ -354,43 +405,91 @@ def summarize(rows: list[dict]) -> dict:
     }
 
 
+def listener_observation() -> str:
+    answers = {"1": "unheard", "2": "heard", "3": "uncertain"}
+    while True:
+        value = input("Во время диалога был слышен тон или щелчок? 1 — нет, 2 — да, 3 — затрудняюсь: ").strip()
+        if value in answers:
+            return answers[value]
+
+
 def save_report(folder: Path, header: dict, rows: list[dict]) -> None:
-    transfers = [row for row in rows if not row["quiet"]]
+    chat = [row for row in rows if row["case"] in CHAT_CASES]
+    transfers = [row for row in rows if not row["quiet"] and row["case"] not in CHAT_CASES]
     summary = {channel: summarize([row for row in transfers if row["channel"] == channel])
                for channel in POSITION}
     cases = dict.fromkeys(row["case"] for row in transfers)
     summary_by_case = {name: summarize([row for row in transfers if row["case"] == name])
                        for name in cases}
     payload = {**header, "summary": summary, "summary_by_case": summary_by_case, "runs": rows}
+    if chat:
+        by_sender = {}
+        for role, maker in (("tx", "HONOR"), ("rx", "Samsung")):
+            planned = sum(step["sender"] == role for row in chat for step in turns(row["case"], row["seed"]))
+            verified = [step for row in chat for step in row.get("turns", []) if step["sender"] == maker]
+            by_sender[maker] = {"planned_in_started_dialogs": planned, "verified": len(verified),
+                                "median_playback_ms": statistics.median(s["played_ms"] for s in verified) if verified else None,
+                                "median_receiver_wait_ms": statistics.median(s["received_ms"] for s in verified) if verified else None}
+        payload["chat_summary"] = {"dialogs": len(chat), "passed": sum(r["status"] == "passed" for r in chat),
+                                   "by_sender": by_sender}
+        ultra = [r for r in chat if r["case"] in ULTRA_CASES + HIGH_CASES]
+        if ultra:
+            payload["ultra_listening"] = {
+                result: sum(r.get("listener", "unobserved") == result for r in ultra)
+                for result in ("unheard", "heard", "uncertain", "unobserved")
+            }
     temp = folder / "report.tmp"
     temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     temp.replace(folder / "report.json")
     fields = ("case", "channel", "attempt", "status", "phase", "quiet", "rx_ms", "bytes", "seed",
               "expected_sha256", "qr_blocks", "sound_blocks", "parity_blocks", "drop_qr_group",
-              "qr_frames_suppressed", "elapsed_ms", "error", "logs")
-    with (folder / "report.csv").open("w", encoding="utf-8-sig", newline="") as output:
+              "qr_frames_suppressed", "elapsed_ms", "listener", "error", "logs")
+    temp = folder / "report.csv.tmp"
+    with temp.open("w", encoding="utf-8-sig", newline="") as output:
         table = csv.DictWriter(output, fields, extrasaction="ignore")
         table.writeheader()
         table.writerows(rows)
+    temp.replace(folder / "report.csv")
+    if chat:
+        temp = folder / "chat-turns.csv.tmp"
+        with temp.open("w", encoding="utf-8-sig", newline="") as output:
+            table = csv.DictWriter(output, ("case", "attempt", "label", "sender", "profile", "copies",
+                                            "kind", "bytes", "sha256", "high_band", "played_ms", "received_ms",
+                                            "repeat_after_reopen_ms", "interrupted_ms"))
+            table.writeheader()
+            for row in rows:
+                for step in row.get("turns", []):
+                    table.writerow({"case": row["case"], "attempt": row["attempt"], **step})
+        temp.replace(folder / "chat-turns.csv")
 
 
 def select_cases(args: argparse.Namespace) -> list[Case]:
     profiles = {"smoke": 0, "standard": 1, "full": 2}
+    chat_profiles = {"chat": MIXED_CHAT_CASES, "ultra": ULTRA_CASES, "ultra-high": HIGH_CASES}
     if args.case:
         candidates = [case for case in CASES if case.name in args.case]
     elif args.profile == "compare":
         candidates = [replace(case, seconds=COMPARISON_SECONDS) for case in CASES
                       if case.name in COMPARISON_CASES]
+    elif args.profile in chat_profiles:
+        names = chat_profiles[args.profile]
+        candidates = [case for case in CASES if case.name in names]
     else:
         candidates = [case for case in CASES if case.profile <= profiles[args.profile]]
     selected = [case for case in candidates if args.channel in ("all", case.channel.lower())]
+    if args.profile in ("ultra", "ultra-high") and any(case.name not in chat_profiles[args.profile] for case in selected):
+        raise RunError("Выберите сценарий соответствующего ультразвукового диапазона")
     if not selected:
         raise RunError("Нет сценариев для заданного профиля и канала")
     return selected
 
 
 def install(sender: Device, receiver: Device, apk_dir: Path, selected: list[Case]) -> dict:
-    apks = [apk_dir / "app-debug.apk", apk_dir / "app-debug-androidTest.apk"]
+    app = apk_dir / "app-debug.apk"
+    chat_qa_app = apk_dir / "Mayak-chat-QA.apk"
+    if PACKAGE.endswith(".linkqa") and not app.is_file() and chat_qa_app.is_file():
+        app = chat_qa_app
+    apks = [app, apk_dir / "app-debug-androidTest.apk"]
     for path in apks:
         if not path.is_file():
             raise RunError(f"Не найден {path}. Соберите или укажите каталог двух APK.")
@@ -404,6 +503,8 @@ def install(sender: Device, receiver: Device, apk_dir: Path, selected: list[Case
         permissions.append((receiver, "CAMERA"))
     if channels & {"SOUND", "HYBRID"}:
         permissions.append((receiver, "RECORD_AUDIO"))
+    if any(case.kind == "CHAT" for case in selected):
+        permissions.append((sender, "RECORD_AUDIO"))
     if any(case.channel == "FLASH" and not case.quiet for case in selected):
         permissions.append((sender, "CAMERA"))
     for device, permission in permissions:
@@ -419,12 +520,13 @@ def main() -> int:
     parser.add_argument("--apk-dir", type=Path, default=ROOT / "artifacts" / "link-test")
     parser.add_argument("--out", type=Path, default=ROOT / "artifacts" / "link-results")
     parser.add_argument("--channel", choices=("all", "qr", "sound", "flash", "hybrid"), default="all")
-    parser.add_argument("--profile", choices=("smoke", "standard", "full", "compare"), default="standard")
+    parser.add_argument("--profile", choices=("smoke", "standard", "full", "compare", "chat", "ultra", "ultra-high"), default="standard")
     parser.add_argument("--case", choices=tuple(case.name for case in CASES), action="append", default=[])
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--seed", type=int, help="Starting fixture seed shared by the scenarios in each repetition")
     parser.add_argument("--condition", default="не указаны", help="Record distance, light, noise and volume")
     parser.add_argument("--positioned", action="store_true", help="Skip positioning with compatible device orientations")
+    parser.add_argument("--listen-check", action="store_true", help="Record a human listening observation after each ultrasonic dialog")
     args = parser.parse_args()
     if args.repeat not in range(1, 11):
         parser.error("--repeat должен быть от 1 до 10")
@@ -432,6 +534,8 @@ def main() -> int:
         parser.error("--seed должен быть от 0 до 999999999")
     try:
         selected = select_cases(args)
+        if args.listen_check and any(case.name not in ULTRA_CASES + HIGH_CASES for case in selected):
+            parser.error("--listen-check применяется только к ультразвуковым диалогам")
         channels = {case.channel for case in selected}
         if args.positioned and len(channels) > 1 and not channels <= {"QR", "HYBRID"}:
             parser.error("--positioned требует одного канала или совместимой пары QR и QR + звук")
@@ -441,15 +545,23 @@ def main() -> int:
                 if case.drop_qr_group is not None:
                     details += f", пропуск QR-группы {case.drop_qr_group}"
                 print(f"{case.name:<26} {case.channel:<6} {case.kind:<5} {details}")
+                if case.kind == "CHAT":
+                    for step in turns(case.name, args.seed or 0):
+                        direction = "HONOR → Samsung" if step["sender"] == "tx" else "Samsung → HONOR"
+                        size = len(base64.b64decode(step["data"]))
+                        profile = "22,13–22,83 кГц" if step.get("highBand") else step["profile"]
+                        print(f"  {direction:<16} {profile:<7} {size:>3} Б  {step['label']}")
             print(f"Сценариев: {len(selected)}")
             return 0
         sender, receiver = connected_pairs(args.sender, args.receiver)
-        print(f"HONOR {sender.model} (Android {sender.android}) → Samsung {receiver.model} (Android {receiver.android})")
+        arrow = "↔" if any(case.kind == "CHAT" for case in selected) else "→"
+        print(f"HONOR {sender.model} (Android {sender.android}) {arrow} Samsung {receiver.model} (Android {receiver.android})")
         if args.action == "check":
             return 0
         seed = args.seed if args.seed is not None else secrets.randbelow(SEED_LIMIT)
         header = {"sender": sender.__dict__, "receiver": receiver.__dict__, "condition": args.condition,
-                  "profile": args.profile, "seed": seed, "planned": len(selected) * args.repeat}
+                  "profile": args.profile, "seed": seed, "planned": len(selected) * args.repeat,
+                  "listen_check": args.listen_check}
         header["apk_sha256"] = install(sender, receiver, args.apk_dir, selected)
         folder = args.out / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6])
         folder.mkdir(parents=True)
@@ -463,6 +575,8 @@ def main() -> int:
                       for channel, hint in POSITION.items() if channel in channels]
         for hint, group in groups:
             if not args.positioned:
+                if any(case.kind == "CHAT" for case in group):
+                    hint = "Расположите телефоны рядом, чтобы оба микрофона слышали динамик второго телефона. Зафиксируйте громкость мультимедиа на обоих."
                 input(hint + "\nРазблокируйте оба телефона, затем нажмите Enter. ")
             for repetition in range(1, args.repeat + 1):
                 for case in group:
@@ -475,7 +589,11 @@ def main() -> int:
                           f"{report.get('rx_ms') or report.get('error', 'контроль')} ", flush=True)
                     if report["status"] == "interrupted" or report.get("cleanup_errors"):
                         return 1
-        return 0 if all(row["status"] == "passed" for row in rows) else 1
+                    if args.listen_check:
+                        report["listener"] = listener_observation()
+                        save_report(folder, header, rows)
+        return 0 if all(row["status"] == "passed" and
+                        (not args.listen_check or row.get("listener") == "unheard") for row in rows) else 1
     except (RunError, EOFError, OSError) as error:
         print(error, file=sys.stderr)
         return 2

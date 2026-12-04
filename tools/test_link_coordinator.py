@@ -22,13 +22,33 @@ class CoordinatorTest(unittest.TestCase):
 
     def test_profiles_cover_the_physical_payload_limits(self):
         cases = link.select_cases(Namespace(channel="all", profile="full", case=[]))
-        self.assertEqual(len(cases), 30)
+        self.assertEqual(len(cases), 42)
         self.assertEqual(len({case.name for case in cases}), len(cases))
         for channel, maximum in (("QR", 65536), ("SOUND", 256), ("FLASH", 1), ("HYBRID", 65536)):
             channel_cases = [case for case in cases if case.channel == channel]
-            self.assertEqual(max(len(case.payload(64)) for case in channel_cases), maximum)
+            self.assertEqual(max(len(case.payload(64)) for case in channel_cases if case.kind != "CHAT"), maximum)
             self.assertEqual(sum(bool(case.quiet) for case in channel_cases), 1)
         self.assertEqual(link.CASES[1].payload(0), b"\xa5")
+
+    def test_audio_profiles_send_same_fixture_to_auto_receiver(self):
+        tuned = [case for case in link.CASES if case.sound_profile and case.short_format is None]
+        self.assertEqual([case.sound_profile for case in tuned], ["FAST", "ROBUST", "QUIET"])
+        self.assertEqual(len({case.payload(1729) for case in tuned}), 1)
+        for case in tuned:
+            flags = link.command(HONOR.serial, "tx", case, "trial", 1729)
+            self.assertEqual(flags[flags.index("sound_profile") + 1], case.sound_profile)
+            self.assertNotIn("sound_profile", link.command(SAMSUNG.serial, "rx", case, "trial", 1729))
+
+    def test_quiet_comparison_controls_format_and_receiver_stays_automatic(self):
+        cases = [case for case in link.CASES if case.short_format is not None]
+        self.assertEqual([case.short_format for case in cases], [False, True])
+        for case in cases:
+            self.assertEqual(case.payload(1729).decode(), "Привет")
+            tx = link.command(HONOR.serial, "tx", case, "trial", 1729)
+            rx = link.command(SAMSUNG.serial, "rx", case, "trial", 1729)
+            self.assertEqual(tx[tx.index("short_format") + 1], str(int(case.short_format)))
+            self.assertIn("short_fixture", rx)
+            self.assertNotIn("short_format", rx)
 
     def test_byte_fixtures_have_stable_cross_language_hash(self):
         case = next(case for case in link.CASES if case.name == "qr-binary-4096")

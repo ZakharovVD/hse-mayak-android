@@ -100,6 +100,8 @@ extern "C" {
                                                GGWAVE_OPERATING_MODE_TX),
         GGWAVE_OPERATING_MODE_TX_ONLY_TONES = 1 << 3,
         GGWAVE_OPERATING_MODE_USE_DSS       = 1 << 4,
+        // Mayak fixed RX: a single 16-tone alphabet, with stationary background tracking.
+        GGWAVE_OPERATING_MODE_MONO_BAND_RX  = 1 << 5,
     };
 
     // GGWave instance parameters
@@ -431,7 +433,8 @@ public:
     static constexpr auto kMaxSamplesPerFrame          = 1024;
     static constexpr auto kMaxDataSize                 = 256;
     static constexpr auto kMaxLengthVariable           = 140;
-    static constexpr auto kMaxLengthFixed              = 64;
+    // Mayak's mono-tone profile carries a 100-byte packet and 3 framing bytes.
+    static constexpr auto kMaxLengthFixed              = 103;
     static constexpr auto kMaxSpectrumHistory          = 4;
     static constexpr auto kMaxRecordedFrames           = 2048;
 
@@ -972,6 +975,11 @@ private:
 
         // fixed-length decoding
         int historyIdFixed = 0;
+        int monoBandStart = -1;
+        int backgroundIndex = 0;
+        ggmatrix<float> monoBackground;
+        float recentToneScores[2][18] = {};
+        int nextToneScores = 0;
 
         ggmatrix<uint8_t> spectrumHistoryFixed;
         ggvector<uint8_t> detectedBins;

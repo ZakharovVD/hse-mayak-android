@@ -139,7 +139,7 @@ public final class PhysicalLinkTest {
                 yield new Protocol.Payload(kind, "Код", new byte[]{(byte) value});
             }
             case TEXT -> new Protocol.Payload(kind, "Сообщение",
-                    ("Маяк " + seed + " • Привет 🌍\n").getBytes(StandardCharsets.UTF_8));
+                    (args.containsKey("short_fixture") ? "Привет" : "Маяк " + seed + " • Привет 🌍\n").getBytes(StandardCharsets.UTF_8));
             case FILE -> {
                 assertTrue(value >= 1 && value <= Protocol.MAX_FILE);
                 byte[] bytes = new byte[value];
@@ -149,7 +149,7 @@ public final class PhysicalLinkTest {
         };
     }
 
-    private static String digest(byte[] bytes) {
+    static String digest(byte[] bytes) {
         StringBuilder out = new StringBuilder(64);
         for (byte part : Protocol.digest(bytes)) out.append(String.format(Locale.ROOT, "%02x", part & 255));
         return out.toString();
@@ -214,6 +214,8 @@ public final class PhysicalLinkTest {
         private volatile int qrBlocks, soundBlocks, parityBlocks, qrFramesSuppressed;
         private volatile boolean cameraReady, audioReady;
         private volatile float peak, noise, contrast;
+        private SoundProfile sendProfile;
+        private SoundTuning sendTuning;
 
         Observer(String token, Channel channel, boolean receiving, File readyMarker, int dropQrGroup, int qrGroups) {
             this.token = token;
@@ -281,7 +283,16 @@ public final class PhysicalLinkTest {
                         if (channel == Channel.HYBRID) session.sendHybrid(payload);
                         else session.sendQr(payload);
                     }
-                    case SOUND -> session.sendSound(payload);
+                    case SOUND -> {
+                        String name = InstrumentationRegistry.getArguments().getString("sound_profile");
+                        sendProfile = name == null ? null : SoundProfile.valueOf(name);
+                        sendTuning = sendProfile == null ? SoundTuning.DEFAULT : SoundTuning.load(screen, sendProfile);
+                        String shortFormat = InstrumentationRegistry.getArguments().getString("short_format");
+                        if (shortFormat != null) {
+                            sendTuning = new SoundTuning(18, 500, 1, 250, "1".equals(shortFormat));
+                        }
+                        session.sendSound(payload, sendProfile, sendTuning);
+                    }
                     case FLASH -> session.sendFlash(payload.bytes[0], false);
                 }
             }
@@ -379,7 +390,13 @@ public final class PhysicalLinkTest {
 
         JSONObject stats() {
             try {
-                return new JSONObject().put("progress", progress).put("total", total)
+                JSONObject fields = new JSONObject();
+                if (sendTuning != null) {
+                    fields.put("sound_profile", sendProfile == null ? "LEGACY" : sendProfile.name())
+                            .put("signal_level", sendTuning.level()).put("gap_ms", sendTuning.gapMs())
+                            .put("copies", sendTuning.copies()).put("short_text", sendTuning.shortText());
+                }
+                return fields.put("progress", progress).put("total", total)
                         .put("qr_blocks", qrBlocks).put("sound_blocks", soundBlocks)
                         .put("parity_blocks", parityBlocks).put("drop_qr_group", dropQrGroup)
                         .put("qr_frames_suppressed", qrFramesSuppressed)
