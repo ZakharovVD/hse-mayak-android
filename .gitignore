@@ -10,3 +10,4 @@ local.properties
 *.apk
 *.aab
 artifacts/
+!releases/Mayak-1.0.1.apk
