@@ -1,0 +1,19 @@
+{
+  "device": "Android Emulator API 35",
+  "start": "История → успешная попытка → В онлайн-реестр",
+  "fixture": "учебная запись из SQLite",
+  "validated": [
+    "успешная запись",
+    "повтор",
+    "чтение без кода по ссылке"
+  ],
+  "link": "https://mayak-hw3-receipts.pcel628.workers.dev/v1/receipts/e834b670-d4b5-3ee1-8aa2-5b679ce070d6",
+  "receipt": {
+    "id": "e834b670-d4b5-3ee1-8aa2-5b679ce070d6",
+    "channel": "QR",
+    "size_bytes": 4096,
+    "duration_ms": 1370,
+    "received_at": 1796373576220,
+    "synced_at": 1796373599754
+  }
+}

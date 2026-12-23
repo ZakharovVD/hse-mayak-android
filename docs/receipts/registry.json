@@ -1,0 +1,95 @@
+{
+  "verified_at_utc": "2026-12-04T08:25:50.171342+00:00",
+  "fixture": {
+    "channel": "QR",
+    "size_bytes": 4096,
+    "duration_ms": 1370,
+    "received_at": 1796372750171
+  },
+  "receipt_url": "https://mayak-hw3-receipts.pcel628.workers.dev/v1/receipts/8c5798ff-ee81-4e47-8601-8662e7f46d8d",
+  "checks": [
+    {
+      "case": "Неверный код записи",
+      "http_status": 401,
+      "response": {
+        "error": "unauthorized"
+      }
+    },
+    {
+      "case": "Запись отсутствует после ошибки",
+      "http_status": 404,
+      "response": {
+        "error": "not_found"
+      }
+    },
+    {
+      "case": "Лишнее поле отклоняется",
+      "http_status": 422,
+      "response": {
+        "error": "invalid_receipt"
+      }
+    },
+    {
+      "case": "Первая запись",
+      "http_status": 201,
+      "response": {
+        "receipt": {
+          "id": "8c5798ff-ee81-4e47-8601-8662e7f46d8d",
+          "channel": "QR",
+          "size_bytes": 4096,
+          "duration_ms": 1370,
+          "received_at": 1796372750171,
+          "synced_at": 1796372751975
+        },
+        "state": "created"
+      }
+    },
+    {
+      "case": "Повтор с тем же ID",
+      "http_status": 200,
+      "response": {
+        "receipt": {
+          "id": "8c5798ff-ee81-4e47-8601-8662e7f46d8d",
+          "channel": "QR",
+          "size_bytes": 4096,
+          "duration_ms": 1370,
+          "received_at": 1796372750171,
+          "synced_at": 1796372751975
+        },
+        "state": "existing"
+      }
+    },
+    {
+      "case": "Тот же ID с другим размером",
+      "http_status": 409,
+      "response": {
+        "error": "receipt_conflict"
+      }
+    },
+    {
+      "case": "Чтение по ссылке",
+      "http_status": 200,
+      "response": {
+        "receipt": {
+          "id": "8c5798ff-ee81-4e47-8601-8662e7f46d8d",
+          "channel": "QR",
+          "size_bytes": 4096,
+          "duration_ms": 1370,
+          "received_at": 1796372750171,
+          "synced_at": 1796372751975
+        }
+      }
+    },
+    {
+      "case": "Четыре одновременных запроса",
+      "http_statuses": [
+        200,
+        200,
+        200,
+        201
+      ],
+      "receipt_id": "d861f77c-f6f3-4985-b68f-d506764c7105",
+      "same_synced_at": true
+    }
+  ]
+}
